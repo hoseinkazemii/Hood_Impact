@@ -1,15 +1,23 @@
-"""Backbone attention network: unstructured hood mesh + impact location -> acceleration history.
+"""The shared network: unstructured mesh + impact location -> acceleration history.
 
-The mesh is an unordered set of XYZ nodes; no grid or element connectivity is
-required. Nodes are embedded, optionally refined by sparse kNN attention
-(mesh_neighborhood.py), and pooled into a fixed set of latent tokens by
-impact-conditioned (FiLM) cross-attention. Latent self-attention mixes the
-tokens, and a decoder of time queries (Fourier features of physical time)
-reads them with cross-attention and couples the requested times with temporal
-self-attention.
+The mesh is an unordered set of XYZ nodes. A node encoder turns them into node
+features, impact-conditioned (FiLM) cross-attention pools those into a fixed
+set of latent tokens, latent self-attention mixes the tokens, and a decoder of
+time queries (Fourier features of physical time) reads them with
+cross-attention and couples the requested times with temporal self-attention.
 
-The model used for training is :class:`mesh_design_change.DesignChangeHistoryNet`,
-which adds a readout of the edited nodes after every decoder block.
+Every model of the comparison is this network:
+
+* Deviator (deviator.py, this work) with its own node encoder, ``node_encoder =
+  "neighborhood"``: a per-node embedding refined by sparse neighborhood attention
+  over each node's nearest neighbours (mesh_neighborhood.py). Deviator adds its
+  change path (the change-node detector and a readout of the changed nodes).
+* The literature baselines (baseline_models.py), ``node_encoder`` = "transolver",
+  "geotransolver" or "meshgraphnet" (options in ``node_encoder_options``), with no
+  change path.
+
+So the models differ only in the node encoder and Deviator's change path; the
+impact conditioning, pooling, latent mixing and decoder are the same code.
 
 ``forward`` accepts the flattened batches built by ``utils.utils.collate_fn``.
 Time contains output-grid coordinates, never measured acceleration. For the
@@ -27,7 +35,11 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
+from baseline_models import BASELINE_MODELS, BaselineNodeEncoder, MeshEdgeTable, resolve_baseline_options
 from mesh_neighborhood import NeighborGraphCache, NeighborhoodAttentionBlock
+
+# "neighborhood": Deviator's node encoder; the others are the literature baselines.
+NODE_ENCODERS = ("neighborhood", *BASELINE_MODELS)
 
 # What configs saved before these keys existed were trained with.
 HISTORICAL_DEFAULTS = {
@@ -61,7 +73,7 @@ def saved_model_kwargs(kwargs: dict, *, format_version: int) -> dict:
     Configs of ``format_version`` 1 (before 2026-11-27) list every option of
     their time; keys a version-1 config lacks take the value runs were trained
     with before the key existed (HISTORICAL_DEFAULTS), so runs before
-    2026-11-22, with half the pooling tokens local and 20 mm kNN offsets,
+    2026-11-22, with half the pooling tokens local and 20 mm neighborhood offsets,
     still load. Version 2 lists exactly the current constructor options.
     """
     if format_version not in (1, 2):
@@ -160,19 +172,30 @@ class FiLM(nn.Module):
 
 
 class MeshImpactHistoryNet(nn.Module):
-    """Impact-conditioned full-mesh attention, then a mesh-reading decoder.
+    """Node encoder, impact-conditioned full-mesh pooling, then a mesh-reading decoder.
 
-    Every node is embedded from its normalized XYZ. ``neighborhood_layers > 0``
-    inserts sparse kNN attention in physical XYZ between the node embedding and
-    pooling. ``num_latents`` learned queries, FiLM-modulated by the impact
-    location, pool all nodes into memory tokens. ``local_latents`` of them carry
-    a learned radial prior around the impact point (0 since 2026-11-22: every
-    query reads the whole hood without spatial bias). Attention costs O(N * L)
+    Node encoder (``encode_nodes``; it takes the mesh only):
+
+    * "neighborhood" (Deviator's): every node is embedded from its normalized
+      XYZ, and ``neighborhood_layers`` (2 if not given) blocks of sparse
+      attention over each node's ``neighborhood_k`` nearest neighbours in
+      physical XYZ refine the embeddings.
+    * a literature baseline (baseline_models.BaselineNodeEncoder, options in
+      ``node_encoder_options``); it has no neighborhood blocks.
+      MeshGraphNet reads each design's mesh edges from ``mesh_graphs`` (a
+      MeshEdgeTable; register_mesh_graph).
+
+    Impact conditioning, the same for every node encoder and every model: the
+    impact location (normalized XY) is embedded once (``impact_embedding``) and
+    FiLM-modulates the ``num_latents`` learned pooling queries
+    (``impact_film``), which pool all node features into memory tokens.
+    ``local_latents`` of the queries carry a learned radial prior around the
+    impact point (0 since 2026-11-22: every query reads the whole hood without
+    spatial bias). The node encoder never receives the impact location, and the
+    decoder reads only the pooled memory. The impact location only chooses
+    *where* the queries read: each memory token is an attention-weighted sum of
+    hood-node values, with no location-only residual. Attention costs O(N * L)
     for N nodes and L latents; no N-by-N matrix is built.
-
-    The impact location only chooses *where* the queries read: each memory
-    token is an attention-weighted sum of hood-node values, with no
-    location-only residual.
 
     Time queries embed sine/cosine pairs of physical time (seconds, recovered
     with the training time scaler) at ``fourier_num_frequencies`` log-spaced
@@ -188,7 +211,7 @@ class MeshImpactHistoryNet(nn.Module):
         latent_layers: int = 3,
         temporal_layers: int = 2,
         dropout: float = 0.1,
-        neighborhood_layers: int = 2,
+        neighborhood_layers: int | None = None,
         neighborhood_k: int = 256,
         neighborhood_scale_mm: float = 0.0,
         neighborhood_chunk_size: int = 1024,
@@ -196,6 +219,8 @@ class MeshImpactHistoryNet(nn.Module):
         fourier_num_frequencies: int = 6,
         fourier_min_frequency_hz: float = 20.0,
         fourier_max_frequency_hz: float = 640.0,
+        node_encoder: str = "neighborhood",
+        node_encoder_options: dict | None = None,
     ):
         super().__init__()
         integer_options = {
@@ -221,6 +246,20 @@ class MeshImpactHistoryNet(nn.Module):
             raise ValueError("fourier_max_frequency_hz must be at least fourier_min_frequency_hz")
         if fourier_num_frequencies == 1 and fourier_min_frequency_hz != fourier_max_frequency_hz:
             raise ValueError("A single Fourier frequency requires equal minimum and maximum frequencies")
+        if node_encoder not in NODE_ENCODERS:
+            raise ValueError(f"node_encoder must be one of {NODE_ENCODERS}; got {node_encoder!r}")
+        if node_encoder == "neighborhood":
+            if node_encoder_options:
+                raise ValueError("node_encoder_options are a baseline's (PhysicsNeMo) options; the neighborhood "
+                                 "encoder takes neighborhood_layers, neighborhood_k and neighborhood_scale_mm")
+            node_encoder_options = None
+            neighborhood_layers = 2 if neighborhood_layers is None else neighborhood_layers
+        else:
+            if neighborhood_layers:
+                raise ValueError(f"neighborhood_layers belong to Deviator's node encoder; "
+                                 f"node_encoder={node_encoder!r} has none")
+            neighborhood_layers = 0
+            node_encoder_options = resolve_baseline_options(node_encoder, node_encoder_options)
         if isinstance(neighborhood_layers, bool) or not isinstance(neighborhood_layers, int) or neighborhood_layers < 0:
             raise ValueError("neighborhood_layers must be a nonnegative integer")
         # 0: offsets in units of the mesh's own median distance to the k-th neighbour.
@@ -239,6 +278,8 @@ class MeshImpactHistoryNet(nn.Module):
         self.neighborhood_scale_mm = neighborhood_scale_mm
         self.attention_dropout = dropout
         self.neighborhood_k = neighborhood_k
+        self.node_encoder = node_encoder
+        self.node_encoder_options = node_encoder_options
 
         # The preprocessor fits mesh and impact scalers independently. Store
         # their affine maps in the checkpoint so relative coordinates always
@@ -249,9 +290,11 @@ class MeshImpactHistoryNet(nn.Module):
         self.register_buffer("impact_scale", torch.ones(2))
 
         # Module creation order fixes the seeded initial weights; keep it.
-        self.node_embedding = nn.Sequential(
-            nn.Linear(3, width), nn.GELU(), nn.Linear(width, width), nn.LayerNorm(width),
-        )
+        self.node_embedding = None
+        if node_encoder == "neighborhood":
+            self.node_embedding = nn.Sequential(
+                nn.Linear(3, width), nn.GELU(), nn.Linear(width, width), nn.LayerNorm(width),
+            )
         self.impact_embedding = nn.Sequential(
             nn.Linear(2, width), nn.GELU(), nn.Linear(width, width),
         )
@@ -301,6 +344,26 @@ class MeshImpactHistoryNet(nn.Module):
         # so it must not enter the checkpoint or a state dict.
         self.neighbor_cache = NeighborGraphCache() if neighborhood_layers else None
         self.impact_film = FiLM(width)
+        # A baseline's node encoder, created last so Deviator's seeded weights are unchanged.
+        self.baseline_encoder = None
+        self.ball_query_cache = None
+        self.mesh_graphs = None  # MeshEdgeTable; plain attribute, derived from the designs' cells
+        self.needs_mesh_edges = node_encoder == "meshgraphnet"
+        if node_encoder != "neighborhood":
+            self.baseline_encoder = BaselineNodeEncoder(node_encoder, width, node_encoder_options)
+            if self.baseline_encoder.ball_query_count:
+                # GeoTransolver's ball queries: exact nearest neighbours on the training device, kept per mesh.
+                self.ball_query_cache = NeighborGraphCache(capacity=256, device_knn=True)
+
+    # Only Deviator (deviator.py) has a change path: change-node detection and a readout of the changed nodes.
+    change_path = False
+
+    def node_encoder_parameter_count(self) -> int:
+        """Parameters of the node encoder (the part that differs between Deviator's network and a baseline)."""
+        if self.baseline_encoder is not None:
+            return sum(p.numel() for p in self.baseline_encoder.parameters())
+        return (sum(p.numel() for p in self.node_embedding.parameters())
+                + sum(p.numel() for p in self.neighborhood_blocks.parameters()))
 
     @torch.no_grad()
     def set_time_scaler(self, mean: float, scale: float) -> None:
@@ -348,7 +411,7 @@ class MeshImpactHistoryNet(nn.Module):
         return mesh[:, :2] - impact_mesh_xy
 
     def _encode_neighborhoods(self, mesh: Tensor, nodes: Tensor) -> Tensor:
-        """Local kNN attention over all nodes, in input order.
+        """Neighborhood attention over all nodes (each node's nearest neighbours), in input order.
 
         The graph depends only on the hood, so it is built once per design and
         reused for every impact. Training registers raw-XYZ graphs for
@@ -368,11 +431,45 @@ class MeshImpactHistoryNet(nn.Module):
             nodes = block(nodes, coordinates, neighbors)
         return nodes
 
+    def baseline_positions(self, mesh: Tensor) -> Tensor:
+        """The normalized mesh in isotropic units: centred, divided by the largest axis scale."""
+        return mesh * (self.mesh_scale / self.mesh_scale.max())
+
+    def register_mesh_graph(self, normalized_mesh, cells) -> None:
+        """Bind a design's mesh edges (from its cells) to its normalized mesh; MeshGraphNet only (else nothing)."""
+        if not self.needs_mesh_edges:
+            return
+        if self.mesh_graphs is None:
+            self.mesh_graphs = MeshEdgeTable()
+        if not self.mesh_graphs.known(normalized_mesh):
+            self.mesh_graphs.register(normalized_mesh, cells)
+
+    def encode_nodes(self, mesh: Tensor) -> Tensor:
+        """(N, width) node features of one normalized mesh (N, 3). The impact location is not an input."""
+        if self.baseline_encoder is None:
+            nodes = self.node_embedding(mesh)
+            if self.neighborhood_blocks:
+                nodes = self._encode_neighborhoods(mesh, nodes)
+            return nodes
+        positions = self.baseline_positions(mesh)
+        neighbors = edges = None
+        if self.ball_query_cache is not None:
+            neighbors = self.ball_query_cache.neighbors(positions, self.baseline_encoder.ball_query_count)
+        if self.needs_mesh_edges:
+            if self.mesh_graphs is None:
+                raise RuntimeError("MeshGraphNet has no mesh edges: register the designs' cells first "
+                                   "(baseline_models.register_mesh_graphs, or register_mesh_graph)")
+            edges = self.mesh_graphs.edges(mesh)
+        return self.baseline_encoder(mesh, positions, neighbors, edges)
+
     def _encode_mesh(self, mesh: Tensor, impact: Tensor, condition: Tensor) -> Tensor:
-        """(num_latents, width) memory tokens of one mesh at one impact location."""
-        nodes = self.node_embedding(mesh)
-        if self.neighborhood_blocks:
-            nodes = self._encode_neighborhoods(mesh, nodes)
+        """(num_latents, width) memory tokens of one mesh at one impact location.
+
+        The node features come from the mesh alone; the impact location enters
+        here, the same way for every model: FiLM on the pooling queries
+        (``condition``) and, with local latents, their radial prior.
+        """
+        nodes = self.encode_nodes(mesh)
         # Normalize before modulation so no immediate LayerNorm removes the FiLM scale/shift.
         query = self.mesh_query(self.impact_film(self.query_norm(self.latent_queries), condition))
         head_width = self.width // self.num_heads
@@ -397,10 +494,10 @@ class MeshImpactHistoryNet(nn.Module):
         return self.mesh_dropout(self.mesh_output(update))
 
     def _decoder_context(self, mesh: Tensor, mesh_batch: Tensor, indentor: Tensor, batch_size: int):
-        """A second memory the decoder reads after each block; none in the backbone.
+        """A second memory the decoder reads after each block; none here (the baselines).
 
-        DesignChangeHistoryNet (mesh_design_change.py) returns its change-node
-        tokens here and reads them in ``_read_decoder_context``.
+        Deviator (deviator.py) returns its change-node tokens here and reads
+        them in ``_read_decoder_context``: its change path.
         """
         return None
 

@@ -247,7 +247,9 @@ class TrainingRoundTripTests(unittest.TestCase):
 
     def test_train_reload_and_predict_keep_sampling_units_and_training_only_scalers(self):
         from toy_local_edits import RAW_TIMES, curve, impact, mesh, training_args, write_dataset
-        from train_mesh_impact_history import CHECKPOINT_NAME, MODEL_DEFAULTS, HistoryPredictor, main
+        from train_mesh_impact_history import (
+            CHECKPOINT_NAME, DEVIATOR_DEFAULTS, SHARED_MODEL_DEFAULTS, HistoryPredictor, main,
+        )
 
         previous_threads = torch.get_num_threads()
         torch.set_num_threads(1)
@@ -274,8 +276,8 @@ class TrainingRoundTripTests(unittest.TestCase):
             self.assertEqual(sum(windows["window_points"]), len(expected_times))
 
             saved = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-            self.assertEqual((saved["format_version"], saved["architecture"]["name"]), (2, "DesignChangeHistoryNet"))
-            self.assertEqual(set(saved["architecture"]["kwargs"]), set(MODEL_DEFAULTS))
+            self.assertEqual((saved["format_version"], saved["architecture"]["name"]), (2, "Deviator"))
+            self.assertEqual(set(saved["architecture"]["kwargs"]), {*SHARED_MODEL_DEFAULTS, *DEVIATOR_DEFAULTS})
             self.assertEqual(saved["prediction_grid"]["time_feature_count"], 12)
             self.assertEqual(saved["prediction_grid"]["fourier"]["frequencies_hz"][0], 20.0)
             self.assertEqual(saved["preprocessing"]["time_subsample_stride"], stride)

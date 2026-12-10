@@ -13,6 +13,12 @@ design's own decks (preflight_local_edits.py checks this). Only the inner panel
 is supported, as the full node block holds the headform at a location-dependent
 position.
 
+Change tokens are not read here: Deviator's first step
+(deviator.DesignChangeDetector, with design 6's inner panel as the
+reference) finds them from each design's inner panel and its elements, without
+node IDs. The listed labels only build the design's mesh, the stand-in for
+reading its own deck.
+
 Sample numbers. The trainer identifies a run's design as (number - 1) // 142
 (the 142 Euro-NCAP grid locations), so a run of design Nn at location L gets the
 sample number 142 * n + L, with design 6 as design 0. A slot then means the same impact
@@ -98,6 +104,23 @@ def base_inner_panel(deck) -> tuple[np.ndarray, np.ndarray]:
     return ids[keep], coords[keep]
 
 
+def inner_panel_faces(deck, node_ids) -> list[tuple[int, ...]]:
+    """The inner panel's elements as rows of ``node_ids`` (the training row order)."""
+    import sys
+
+    from utils.utils import INNER_PANEL_ELSET
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent / "abaqus_scripts"))
+    from inp_geom import Deck
+
+    parsed = Deck(str(deck))
+    row_of = {int(node): row for row, node in enumerate(node_ids)}
+    faces = [tuple(row_of[int(n)] for n in parsed.elems[e]) for e in parsed.elsets[INNER_PANEL_ELSET]]
+    if not faces or len({n for face in faces for n in face}) != len(node_ids):
+        raise ValueError(f"{deck}: the inner panel's elements do not use exactly its nodes")
+    return faces
+
+
 def read_changes(changes_dir, design: str) -> pd.DataFrame:
     path = Path(changes_dir) / f"{design}_changed_nodes.csv"
     table = pd.read_csv(path)
@@ -107,75 +130,58 @@ def read_changes(changes_dir, design: str) -> pd.DataFrame:
 
 
 class LocalEditGeometry:
-    """Design-6 inner panel plus each design's changed nodes; one mesh per design."""
+    """Design-6 inner panel plus each design's edit: one mesh per design, and the panel's elements."""
 
-    def __init__(self, base_ids, base_xyz, changes_dir):
+    def __init__(self, base_ids, base_xyz, changes_dir, faces=None):
         self.base_ids = np.asarray(base_ids, dtype=np.int64)
         self.base_xyz = np.asarray(base_xyz, dtype=np.float32)
         self.changes_dir = Path(changes_dir)
+        # Inner-panel elements as row tuples, the cells of every design (the edits move nodes only).
+        self.faces = faces
         self.row_of = {int(node): row for row, node in enumerate(self.base_ids)}
-        self._meshes, self._changes = {}, {}
+        self._meshes = {}
 
     @classmethod
     def from_manifest(cls, manifest_path, inp_dir):
         manifest = load_manifest(manifest_path)
         deck = base_deck_path(inp_dir, manifest)
-        return cls(*base_inner_panel(deck), Path(manifest_path).parent / CHANGES_DIR), manifest, deck
+        ids, xyz = base_inner_panel(deck)
+        return cls(ids, xyz, Path(manifest_path).parent / CHANGES_DIR, inner_panel_faces(deck, ids)), manifest, deck
 
-    def changes(self, design: int) -> dict:
-        """Mesh rows, node IDs and "static" rows of design ``design`` (an int).
+    def _edit(self, design: int) -> tuple[np.ndarray, np.ndarray]:
+        """(rows, dz) of design ``design`` from its table, checked against the base deck."""
+        if design == BASE_DESIGN_ID:
+            return np.zeros(0, np.int64), np.zeros(0, np.float32)
+        table = read_changes(self.changes_dir, design_name(design))
+        outside = [int(n) for n in table["label"] if int(n) not in self.row_of]
+        if outside:
+            raise ValueError(f"{design_name(design)}: changed nodes {outside[:5]} are not in the inner panel")
+        rows = np.array([self.row_of[int(n)] for n in table["label"]], dtype=np.int64)
+        listed = table[["x", "y", "z_design6"]].to_numpy(np.float64)
+        error = float(np.abs(self.base_xyz[rows].astype(np.float64) - listed).max()) if len(rows) else 0.0
+        if error > BASE_MATCH_TOLERANCE_MM:
+            raise ValueError(f"{design_name(design)}: the base deck differs from z_design6 by {error:.3g} mm; "
+                             "it is not design 6")
+        dz = table["dz"].to_numpy(np.float32)
+        if np.abs(dz).min(initial=1.0) <= 0:
+            raise ValueError(f"{design_name(design)}: a listed node has dz = 0")
+        return rows, dz
 
-        Static columns (mesh_design_change.STATIC_CHANNELS): base_x, base_y,
-        base_z (design 6), dx, dy, dz (mm). The edits move z only.
-        """
-        if design not in self._changes:
-            if design == BASE_DESIGN_ID:
-                rows, dz = np.zeros(0, np.int64), np.zeros(0, np.float32)
-            else:
-                table = read_changes(self.changes_dir, design_name(design))
-                outside = [int(n) for n in table["label"] if int(n) not in self.row_of]
-                if outside:
-                    raise ValueError(f"{design_name(design)}: changed nodes {outside[:5]} are not in the inner panel")
-                rows = np.array([self.row_of[int(n)] for n in table["label"]], dtype=np.int64)
-                listed = table[["x", "y", "z_design6"]].to_numpy(np.float64)
-                error = float(np.abs(self.base_xyz[rows].astype(np.float64) - listed).max()) if len(rows) else 0.0
-                if error > BASE_MATCH_TOLERANCE_MM:
-                    raise ValueError(f"{design_name(design)}: the base deck differs from z_design6 by {error:.3g} mm; "
-                                     "it is not design 6")
-                dz = table["dz"].to_numpy(np.float32)
-                if np.abs(dz).min(initial=1.0) <= 0:
-                    raise ValueError(f"{design_name(design)}: a listed node has dz = 0")
-            static = np.zeros((len(rows), 6), np.float32)
-            static[:, :3], static[:, 5] = self.base_xyz[rows], dz
-            self._changes[design] = {"node_ids": self.base_ids[rows], "static": static, "rows": rows}
-        return self._changes[design]
+    def cells(self, design: int):
+        """The inner panel's elements as row tuples (one set for every design)."""
+        if self.faces is None:
+            raise ValueError("The inner panel's elements are not loaded (use LocalEditGeometry.from_manifest)")
+        return self.faces
 
     def mesh(self, design: int) -> np.ndarray:
         """(N, 3) float32 inner-panel mesh of design ``design``, shared by all its runs."""
         if design not in self._meshes:
-            change = self.changes(design)
+            rows, dz = self._edit(design)
             mesh = self.base_xyz.copy()
-            mesh[change["rows"], 2] += change["static"][:, 5]
+            mesh[rows, 2] += dz
             mesh.setflags(write=False)
             self._meshes[design] = mesh
         return self._meshes[design]
-
-
-def load_design_changes(manifest_path, inp_dir, designs):
-    """({design: change}, report): the change nodes of ``designs`` (ints), see LocalEditGeometry.changes."""
-    geometry, _, deck = LocalEditGeometry.from_manifest(manifest_path, inp_dir)
-    changes = {int(design): geometry.changes(int(design)) for design in designs}
-    report = {
-        "rule": {"change_nodes": "the inner-panel nodes listed in design_changes/<design>_changed_nodes.csv "
-                                 "(every node the edit moved, z only)",
-                 "displacement_from": f"design 6 ({BASE_DESIGN}), from {deck.name}"},
-        "static_channels": ["base_x", "base_y", "base_z", "dx", "dy", "dz"],
-        "designs": {design_name(d): {"change_nodes": len(c["rows"]),
-                                     "max_displacement_mm": float(np.abs(c["static"][:, 5]).max(initial=0.0))}
-                    for d, c in sorted(changes.items())},
-        "base_deck": str(deck),
-    }
-    return changes, report
 
 
 def dataset_rows(manifest, include_base=False):

@@ -6,10 +6,11 @@ will train (run_mesh_change_local_edits_delta.sbatch passes the same list):
     python preflight_local_edits.py --data-format localedits --inp-dir ... [training options]
 
 Checks every curve file of the edited runs and of design 6 (the reference), the
-change tables against the design-6 deck, the meshes built for the held-out
-designs and two training designs against their own decks, the time grid, and a
-CUDA forward/backward of the configured network. With neighborhood layers the
-probe writes one hood's kNN graph into the neighbor-graph cache, which training
+change tables against the design-6 deck, the change-node detector (Deviator's
+change path only), the meshes built for the held-out designs and two training
+designs against their own decks, the time grid, and a CUDA forward/backward of
+the configured model (--model). With neighborhood layers (Deviator) the probe
+writes one hood's neighbor graph into the neighbor-graph cache, which training
 reuses; nothing else is written.
 """
 from __future__ import annotations
@@ -25,13 +26,13 @@ import torch
 
 # Import the training entry point so missing training dependencies fail here,
 # before the scheduler starts the full dataset load.
-from train_mesh_impact_history import MODEL_DEFAULTS, Config, DataPreprocessor, parse_args, validate_data
+from train_mesh_impact_history import Config, DataPreprocessor, build_model, model_kwargs, parse_args, validate_data
 from local_edits_data import (
     BASE_DESIGN, BASE_DESIGN_ID, LOCATIONS, LocalEditGeometry, base_inner_panel, dataset_rows, design_name,
     sample_number,
 )
 from local_edit_metrics import design_classes
-from mesh_design_change import DesignChangeHistoryNet, DesignChangeTable, change_displacement_rms
+from deviator import DesignChangeDetector, DesignChangeTable, change_displacement_rms
 
 EDITED_LOCATIONS = 18
 DECK_CHECK_TOLERANCE_MM = 1e-3
@@ -49,14 +50,15 @@ def validate_runtime(require_cuda):
         raise ValueError("CUDA was requested but is unavailable in this Python environment")
 
 
-def validate_cuda_model(data, design, change, neighbor_cache_dir, model_options, base_mesh=None):
-    """CUDA forward/backward of a small DesignChangeHistoryNet with the configured options.
+def validate_cuda_model(data, design, change, neighbor_cache_dir, model, model_options, base_mesh=None, cells=None):
+    """CUDA forward/backward of a small ``model`` (--model) with the configured options.
 
-    The first run is read with its edited design's change nodes, so the change
-    readouts must receive a gradient (and, with change locality, the locality
-    rates). With ``base_mesh`` (training on design 6) that hood is also read as
-    a design with no change nodes. Mesh, impact and time are standardized with
-    this one example's statistics; nothing reaches training.
+    For Deviator the first run is read with its edited design's change nodes
+    (``change``), so the change readouts must receive a gradient (and, with
+    change locality, the locality rates). With ``base_mesh`` (training on design
+    6) that hood is also read (for Deviator, as a design with no change nodes).
+    A baseline's node encoder must receive a gradient. Mesh, impact and time are
+    standardized with this one example's statistics; nothing reaches training.
     """
     mesh = np.asarray(data["mesh_geometries"][0], dtype=np.float32)
     mean = mesh.mean(axis=0)
@@ -69,16 +71,18 @@ def validate_cuda_model(data, design, change, neighbor_cache_dir, model_options,
     time = np.asarray(data["time_arrays"][0], dtype=np.float32)
     time_mean, time_scale = float(time.mean()), max(float(time.std()), 1e-6)
     time = torch.as_tensor((time - time_mean) / time_scale, device="cuda")
-    model = DesignChangeHistoryNet(width=16, num_heads=2, num_latents=4, latent_layers=1, temporal_layers=1,
-                                   dropout=0.0, **model_options).to("cuda")
-    # Wiring probe only: training registers each design's own meshes instead.
-    changes = {design: change}
-    if base_mesh is not None:
-        changes[BASE_DESIGN_ID] = {"static": np.zeros((0, 6), np.float32)}
-    model.design_changes = DesignChangeTable.from_changes(changes)
-    model.design_changes.register(mesh, design)
-    if model.design_change_features == "edit":
-        model.set_change_displacement_scale(change_displacement_rms({design: change}, [design]))
+    model = build_model(model, {**model_options, "width": 16, "num_heads": 2, "num_latents": 4, "latent_layers": 1,
+                                "temporal_layers": 1, "dropout": 0.0}).to("cuda")
+    if model.change_path:
+        # Wiring probe only: training registers each design's own meshes instead.
+        changes = {design: change}
+        if base_mesh is not None:
+            changes[BASE_DESIGN_ID] = {"static": np.zeros((0, 6), np.float32)}
+        model.design_changes = DesignChangeTable.from_changes(changes)
+        model.design_changes.register(mesh, design)
+        if model.design_change_features == "edit":
+            model.set_change_displacement_scale(change_displacement_rms({design: change}, [design]))
+    model.register_mesh_graph(mesh, cells)  # MeshGraphNet only: the inner panel's elements
     model.set_coordinate_scalers(mean, scale, mean[:2], scale[:2])
     model.set_time_scaler(time_mean, time_scale)
     if model.neighborhood_blocks:
@@ -98,14 +102,20 @@ def validate_cuda_model(data, design, change, neighbor_cache_dir, model_options,
         raise ValueError("CUDA model probe produced missing spatial-bias or nonfinite gradients")
     if any(parameter.grad is None for parameter in model.neighborhood_blocks.parameters()):
         raise ValueError("CUDA model probe produced missing neighborhood gradients")
+    if model.baseline_encoder is not None and not any(
+            parameter.grad is not None and parameter.grad.abs().sum() > 0
+            for parameter in model.baseline_encoder.parameters()):
+        raise ValueError(f"CUDA model probe produced no gradient for the {model.node_encoder} node encoder")
     if any(readout.output.weight.grad is None or not readout.output.weight.grad.abs().sum() > 0
-           for readout in model.change_readouts):
+           for readout in getattr(model, "change_readouts", ())):
         raise ValueError("CUDA model probe produced no gradient for a design-change readout")
-    if model.change_locality and model.change_log_rate.grad is None:
+    if getattr(model, "change_locality", False) and model.change_log_rate.grad is None:
         raise ValueError("CUDA model probe: the change-locality rates are not in the graph")
     if base_mesh is not None:
         base = torch.as_tensor((np.asarray(base_mesh, dtype=np.float32) - mean) / scale, device="cuda")
-        model.design_changes.register(base, BASE_DESIGN_ID)
+        if model.change_path:
+            model.design_changes.register(base, BASE_DESIGN_ID)
+        model.register_mesh_graph(base, cells)
         if model.neighborhood_blocks:
             model.neighbor_cache.register_geometry(base_mesh, base * model.mesh_scale, model.neighborhood_k)
         with torch.no_grad():
@@ -116,10 +126,11 @@ def validate_cuda_model(data, design, change, neighbor_cache_dir, model_options,
         if not torch.isfinite(base_prediction).all():
             raise ValueError("CUDA model probe: design 6 (no change nodes) gave an invalid history")
     torch.cuda.synchronize()
-    print(f"GPU: {torch.cuda.get_device_name(0)} | {type(model).__name__} "
-          f"(change tokens: {model.design_change_features}, change locality: {model.change_locality}) | "
-          f"neighborhood_layers={len(model.neighborhood_blocks)} | forward/backward: passed"
-          + (" | design 6 read with no change nodes: passed" if base_mesh is not None else ""))
+    change = (f"change path (tokens: {model.design_change_features}, locality: {model.change_locality})"
+              if model.change_path else "no change path")
+    print(f"GPU: {torch.cuda.get_device_name(0)} | {type(model).__name__}, node encoder {model.node_encoder}, "
+          f"{change} | neighborhood_layers={len(model.neighborhood_blocks)} | forward/backward: passed"
+          + (" | design 6 read: passed" if base_mesh is not None else ""))
     if model.neighborhood_blocks:
         print(f"Neighbor graph cache: built={model.neighbor_cache.builds} | loaded from disk={model.neighbor_cache.disk_hits}")
 
@@ -174,8 +185,7 @@ def check_decks(geometry, manifest, inp_dir, designs):
         error = float(np.abs(xyz - geometry.mesh(design)).max())
         if error > DECK_CHECK_TOLERANCE_MM:
             raise ValueError(f"{name}: built mesh differs from {deck.name} by {error:.3g} mm")
-        moved = len(geometry.changes(design)["rows"])
-        print(f"Mesh check: {name} = design 6 + {moved} moved nodes matches {deck.name} (max error {error:.1e} mm)")
+        print(f"Mesh check: {name} = design 6 + its listed dz matches {deck.name} (max error {error:.1e} mm)")
 
 
 def main(argv=None):
@@ -191,10 +201,22 @@ def main(argv=None):
         manifest = dataset_rows(manifest, include_base=True)
         print(f"Base hood: inner panel of {base_deck} ({len(geometry.base_ids)} nodes)")
         designs = check_files(manifest, acceleration_dir)
-        for design in designs:
-            geometry.changes(design)  # reads each table and checks it against the base deck
         print(f"Change tables: {len(designs)} read; every listed node is on the inner panel and z_design6 "
               f"matches the base deck")
+        options = model_kwargs(args)
+        found = {}
+        if args.model == "deviator" and args.change_path:
+            # Step 1 of Deviator's change path, as training sets it up: design 6's inner panel is the reference.
+            detector = DesignChangeDetector(geometry.base_xyz, geometry.faces, kind="shell")
+            found = {design: detector.detect(geometry.mesh(design), geometry.cells(design)) for design in designs}
+            untokened = [design_name(d) for d, change in found.items()
+                         if d != BASE_DESIGN_ID and not len(change["static"])]
+            if untokened:
+                raise ValueError(f"The change-node detector finds no change in {untokened} against design 6")
+            counts = [len(change["static"]) for d, change in found.items() if d != BASE_DESIGN_ID]
+            print(f"Change-node detector: {min(counts)}-{max(counts)} tokens per edited design")
+        else:
+            print(f"Change-node detector: not used (--model {args.model} has no change path)")
         classes = design_classes(Path(manifest_path).parent)
         training = check_split(args, designs, classes)
         check_decks(geometry, manifest, inp_dir,
@@ -222,11 +244,9 @@ def main(argv=None):
             from mesh_neighborhood import default_neighbor_cache_directory
             cache = args.neighbor_cache_dir or default_neighbor_cache_directory(inp_dir)
             # The probe's own small width, heads, latents and depth; every other option as configured.
-            options = {key: getattr(args, key) for key in MODEL_DEFAULTS
-                       if key not in ("width", "num_heads", "num_latents", "latent_layers", "temporal_layers",
-                                      "dropout")}
-            validate_cuda_model(data, design, geometry.changes(design), cache, options,
-                                base_mesh=geometry.mesh(BASE_DESIGN_ID) if args.train_on_base_design else None)
+            validate_cuda_model(data, design, found.get(design), cache, args.model, options,
+                                base_mesh=geometry.mesh(BASE_DESIGN_ID) if args.train_on_base_design else None,
+                                cells=geometry.cells(design))
         else:
             print("CUDA probe: skipped (--device is not cuda)")
         print("Preflight passed.")

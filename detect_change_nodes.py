@@ -34,16 +34,36 @@ Method: two-way point-to-boundary deviation with a discretization tolerance.
    coincide with edited ones the two share one discretization (a morph) and the
    tolerance is zero.
 4. Hysteresis along each boundary's own edges: a node is changed when its distance
-   exceeds tau_low = max(k_low * sigma, floor_mm) + kappa * tolerance and it is
+   exceeds tau_low = max(k_low * sigma, floor) + kappa * tolerance and it is
    connected through such nodes to one above tau_high = max(k_high * sigma,
-   2 * floor_mm) + 2 * kappa * tolerance, in a connected region of at least
+   2 * floor) + 2 * kappa * tolerance, in a connected region of at least
    min_nodes nodes (10 on a surface, 3 on a curve: about three cells across).
+   floor, the smallest deviation reported on a noise-free pair, is a fraction
+   (1e-3) of the reference's median boundary edge: 0.01 mm on the hood's 10 mm
+   cells, the value the hood was tuned with. No length is set by hand.
+5. Support across the sides. A seeded region smaller than min_nodes is kept when
+   the closest points of its nodes lie within support_cells (2) edges of a strong
+   change of the other design: a changed region whose peak distance reaches
+   support_strength (10) x its tau_high. The new top of a shortened fin is such a
+   region: one or two nodes after a remesh, next to the removed wall the other side
+   finds (B3: > 5000 x tau_high). The strength rule keeps a false region from being
+   copied to the other side: the hood's smooth-CAD stand-in leaves a 21-node patch
+   that peaks at 1.2-3.3 x tau_high depending on the remesh; real hood edits peak
+   at >= 185 x. At 3 x the patch still lent 12-14 false flags to 8 of 72 designs.
 
 Defaults were set on the hood's design 6 against gmsh remeshes of itself (no edit,
 so no labels): kappa = 1, feature_deg = 45 flags <= 0.14% of the 18,182 nodes in
 clusters of <= 7 nodes; without the tolerance 29-37%. See
 verify_change_node_detection.py (hood) and verify_change_node_detection_benchmarks.py
-(B1-B4).
+(B1-B4); evaluate_change_node_detection_campaign.py scores the hood and every
+B1/B3/B4 campaign design.
+
+Edit tokens (edit_tokens, mesh_change): every changed node on either side becomes a
+token (anchor, offset), both in the reference design's frame:
+  reference node   anchor = the node, offset = its closest point on the edited boundary - the node
+  edited node      anchor = its closest point on the reference boundary, offset = the node - anchor
+so anchor + offset is always on the edited boundary. This is the node-ID token
+(base position, displacement) without the IDs.
 
 Only the normal part of a change is observable. A node that slides along an
 unchanged boundary (down a straight wall, say) leaves the shape as it was, and no
@@ -59,9 +79,15 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
+# Raise when the detection logic changes in a way the settings do not show: saved runs
+# (deviator.DesignChangeDetector) then refuse to detect new designs differently.
+DETECTOR_VERSION = "2026-12-06"
 MAD_TO_SIGMA = 1.4826
 SHARED_NODE_FRACTION = 0.5  # above this the meshes share a discretization (morph)
 MIN_NODES = {1: 3, 2: 10}   # smallest changed region: about three cells across
+FLOOR_FRACTION = 1e-3       # smallest reported deviation / the reference's median boundary edge
+SUPPORT_CELLS = 2.0         # a small region is kept within this many edges of the other side's change
+SUPPORT_STRENGTH = 10.0     # ... if that change peaks at >= this multiple of its tau_high
 # Corner order of the faces of first-order solid elements (Abaqus numbering).
 SOLID_FACES = {
     8: ((0, 1, 2, 3), (4, 7, 6, 5), (0, 4, 5, 1), (1, 5, 6, 2), (2, 6, 7, 3), (3, 7, 4, 0)),  # C3D8
@@ -151,6 +177,11 @@ class Surface:
             self._edges = mesh_edges(self.faces)
         return self._edges
 
+    def median_edge(self) -> float:
+        """Median cell-edge length (mm)."""
+        edges = self.edges()
+        return float(np.median(np.linalg.norm(self.points[edges[:, 0]] - self.points[edges[:, 1]], axis=1)))
+
     def element_size(self) -> tuple[np.ndarray, np.ndarray]:
         """Mean edge length at each node, and the largest of those over each cell's corners."""
         edges = self.edges()
@@ -219,8 +250,14 @@ def mesh_boundary(points, elements, kind: str = "auto") -> tuple[Surface, np.nda
     plane; 3D: C3D8 hexes or C3D4 tets), or "auto": 2D points or a planar mesh with
     3/4-node elements is a 2D solid; 8-node elements are hexes; 3D 4-node elements
     are tets when they have volume, else shell quads; 3D triangles are a shell.
+    elements: an (E, k) array of 0-based node indices, or, for a shell that mixes
+    triangles and quads (the hood's inner panel), a sequence of node-index tuples.
     """
     points = np.asarray(points, dtype=np.float64)
+    if not isinstance(elements, np.ndarray) and len({len(e) for e in elements}) > 1:
+        if kind not in ("auto", "shell"):
+            raise ValueError("Elements of mixed sizes are supported for shells only")
+        return _shell_boundary(points, [tuple(int(n) for n in e) for e in elements])
     elements = np.asarray(elements, dtype=np.int64)
     if elements.ndim != 2:
         raise ValueError("elements must be an (E, k) array of 0-based node indices (one element type)")
@@ -253,10 +290,18 @@ def mesh_boundary(points, elements, kind: str = "auto") -> tuple[Surface, np.nda
         cells = _unshared(faces)
     else:
         raise ValueError(f"kind must be auto, shell or solid; got {kind!r}")
-    node_index = np.unique(cells)
+    return _shell_boundary(points, [tuple(c) for c in cells.tolist()])
+
+
+def _shell_boundary(points, cells) -> tuple[Surface, np.ndarray]:
+    """The surface of ``cells`` (node-index tuples) on the nodes they use, and those nodes' mesh rows."""
+    used = np.fromiter((n for cell in cells for n in cell), dtype=np.int64)
+    if used.size and (used.min() < 0 or used.max() >= len(points)):
+        raise ValueError("elements refer to nodes outside points")
+    node_index = np.unique(used)
     local = np.full(len(points), -1, dtype=np.int64)
     local[node_index] = np.arange(len(node_index))
-    return Surface(points[node_index], [tuple(c) for c in local[cells]]), node_index
+    return Surface(points[node_index], [tuple(local[list(cell)]) for cell in cells]), node_index
 
 
 def _unshared(faces):
@@ -280,6 +325,10 @@ class ChangeDetection:
     tau_low: np.ndarray       # (N,) mm
     tau_high: np.ndarray      # (N,) mm
     shared_fraction: float    # reference nodes that coincide with an edited node
+    floor: float              # mm, smallest deviation reported on a noise-free pair
+    region: np.ndarray        # (N,) seeded region of each node, -1 outside every seeded region
+    small: np.ndarray         # (N,) bool, in a seeded region below min_nodes (not changed unless supported)
+    supported: np.ndarray     # (N,) bool, small-region nodes kept by the other side's change (step 5)
 
 
 def noise_sigma(signed) -> float:
@@ -287,9 +336,9 @@ def noise_sigma(signed) -> float:
     return float(MAD_TO_SIGMA * np.median(np.abs(signed - np.median(signed))))
 
 
-def hysteresis(low, high, edges, count, min_nodes: int = 1) -> np.ndarray:
-    """Nodes in ``low`` connected through ``low`` nodes to a node in ``high``, in
-    connected regions of at least ``min_nodes`` nodes."""
+def seeded_regions(low, high, edges, count) -> tuple[np.ndarray, np.ndarray]:
+    """(region label of each node, -1 if none; node count of each label) of the regions
+    of ``low`` nodes, connected along ``edges``, that hold a ``high`` node."""
     low = np.asarray(low, dtype=bool)
     high = np.asarray(high, dtype=bool) & low
     keep = low[edges[:, 0]] & low[edges[:, 1]]
@@ -298,8 +347,20 @@ def hysteresis(low, high, edges, count, min_nodes: int = 1) -> np.ndarray:
     _, label = connected_components(graph, directed=False)
     seeded = np.zeros(label.max() + 1, dtype=bool)
     seeded[label[high]] = True
-    seeded &= np.bincount(label[low], minlength=len(seeded)) >= min_nodes
-    return low & seeded[label]
+    size = np.bincount(label[low], minlength=len(seeded))
+    return np.where(low & seeded[label], label, -1), size
+
+
+def hysteresis(low, high, edges, count, min_nodes: int = 1) -> np.ndarray:
+    """Nodes in ``low`` connected through ``low`` nodes to a node in ``high``, in
+    connected regions of at least ``min_nodes`` nodes."""
+    region, size = seeded_regions(low, high, edges, count)
+    return (region >= 0) & (size[np.maximum(region, 0)] >= min_nodes)
+
+
+def deviation_floor(reference: Surface, fraction: float = FLOOR_FRACTION) -> float:
+    """Smallest deviation (mm) reported on a noise-free pair: ``fraction`` x the reference's median edge."""
+    return fraction * reference.median_edge()
 
 
 def shared_node_fraction(reference: Surface, edited: Surface) -> float:
@@ -322,33 +383,67 @@ def _detect(nodes: Surface, other: Surface, tolerance_of, k_low, k_high, floor_m
     sigma = noise_sigma(signed)
     tau_low = max(k_low * sigma, floor_mm) + kappa * tolerance
     tau_high = max(k_high * sigma, 2.0 * floor_mm) + 2.0 * kappa * tolerance
-    changed = hysteresis(distance > tau_low, distance > tau_high, nodes.edges(), len(nodes.points), min_nodes)
+    region, size = seeded_regions(distance > tau_low, distance > tau_high, nodes.edges(), len(nodes.points))
+    seeded = region >= 0
+    changed = seeded & (size[np.maximum(region, 0)] >= min_nodes)
     return ChangeDetection(changed, distance, signed, displacement, closest, tolerance, sigma, tau_low, tau_high,
-                           shared)
+                           shared, floor_mm, region, seeded & ~changed, np.zeros(len(changed), bool))
+
+
+def _strong(detection: ChangeDetection, strength: float) -> np.ndarray:
+    """Changed nodes in regions whose peak distance reaches ``strength`` x their tau_high."""
+    if not detection.changed.any():
+        return detection.changed.copy()
+    peak = np.zeros(detection.region.max() + 1)
+    np.maximum.at(peak, detection.region[detection.changed],
+                  (detection.distance / detection.tau_high)[detection.changed])
+    return detection.changed & (peak[np.maximum(detection.region, 0)] >= strength)
+
+
+def _support(detection: ChangeDetection, other: Surface, other_strong, reach: float) -> None:
+    """Keep the small regions of ``detection`` whose closest points on ``other`` lie
+    within ``reach`` of a node of a strong change of ``other`` (step 5)."""
+    if not detection.small.any() or not other_strong.any():
+        return
+    small = np.flatnonzero(detection.small)
+    distance, _ = cKDTree(other.points[other_strong]).query(detection.closest[small], distance_upper_bound=reach)
+    regions = np.unique(detection.region[small[np.isfinite(distance)]])
+    detection.supported = detection.small & np.isin(detection.region, regions)
+    detection.changed = detection.changed | detection.supported
 
 
 def detect_edit(reference: Surface, edited: Surface, k_low: float = 3.0, k_high: float = 6.0,
-                floor_mm: float = 0.01, kappa: float = 1.0, feature_deg: float = 45.0,
-                min_nodes: int | None = None) -> tuple[ChangeDetection, ChangeDetection]:
+                floor_fraction: float = FLOOR_FRACTION, kappa: float = 1.0, feature_deg: float = 45.0,
+                min_nodes: int | None = None, support_cells: float = SUPPORT_CELLS,
+                support_strength: float = SUPPORT_STRENGTH,
+                floor_mm: float | None = None) -> tuple[ChangeDetection, ChangeDetection]:
     """(changes at the reference boundary nodes, changes at the edited boundary nodes).
 
-    floor_mm: smallest deviation reported on a noise-free pair (the hood edits are
-    binned to 0.01 mm). kappa: multiple of the chordal tolerance (0 = none).
+    floor_fraction: smallest deviation reported on a noise-free pair, as a fraction of
+    the reference's median boundary edge (1e-3: 0.01 mm on the hood's 10 mm cells).
+    floor_mm overrides it with a length (the detector before 2026-12-06 used 0.01 mm).
+    kappa: multiple of the chordal tolerance (0 = none).
     feature_deg: joints sharper than this are kept corners / feature lines.
     min_nodes: smallest changed region kept (default 10 on a surface, 3 on a curve).
+    support_cells: a smaller seeded region is kept when it lies within this many median
+    edges of the other side's change (0 = never; the detector before 2026-12-06).
+    support_strength: only a change whose peak distance reaches this multiple of its
+    tau_high lends support.
     """
     if reference.dim != edited.dim:
         raise ValueError("Both boundaries must be curves, or both surfaces")
     min_nodes = MIN_NODES[reference.dim] if min_nodes is None else min_nodes
-    if not 0 < k_low <= k_high or floor_mm <= 0 or kappa < 0 or min_nodes < 1:
-        raise ValueError("Need 0 < k_low <= k_high, floor_mm > 0, kappa >= 0 and min_nodes >= 1")
+    floor = deviation_floor(reference, floor_fraction) if floor_mm is None else float(floor_mm)
+    if not 0 < k_low <= k_high or not floor > 0 or kappa < 0 or min_nodes < 1 or support_cells < 0:
+        raise ValueError("Need 0 < k_low <= k_high, a positive floor, kappa >= 0, min_nodes >= 1 "
+                         "and support_cells >= 0")
     shared = shared_node_fraction(reference, edited)
     if shared >= SHARED_NODE_FRACTION:
         kappa = 0.0  # one discretization: no chordal error between the two
     curvature_node, curvature_cell = reference.curvature(feature_deg)
     size_reference_node, size_reference_cell = reference.element_size()
     size_edited_node, size_edited_cell = edited.element_size()
-    options = (k_low, k_high, floor_mm, kappa, min_nodes, shared)
+    options = (k_low, k_high, floor, kappa, min_nodes, shared)
     on_reference = _detect(
         reference, edited,
         lambda cell: curvature_node * (size_reference_node ** 2 + size_edited_cell[cell] ** 2) / 8.0,
@@ -357,7 +452,97 @@ def detect_edit(reference: Surface, edited: Surface, k_low: float = 3.0, k_high:
         edited, reference,
         lambda cell: curvature_cell[cell] * (size_edited_node ** 2 + size_reference_cell[cell] ** 2) / 8.0,
         *options)
+    if support_cells > 0:
+        reference_strong = _strong(on_reference, support_strength)
+        edited_strong = _strong(on_edited, support_strength)
+        _support(on_reference, edited, edited_strong, support_cells * edited.median_edge())
+        _support(on_edited, reference, reference_strong, support_cells * reference.median_edge())
     return on_reference, on_edited
+
+
+def detector_settings(**options) -> dict:
+    """Every setting detect_edit decides with, defaults resolved (JSON-ready).
+
+    Two detections with equal settings, kind and meshes give the same tokens;
+    deviator.DesignChangeDetector hashes this record into its signature.
+    """
+    import inspect
+
+    parameters = inspect.signature(detect_edit).parameters
+    unknown = set(options) - (set(parameters) - {"reference", "edited"})
+    if unknown:
+        raise ValueError(f"Unknown detector options {sorted(unknown)}")
+    settings = {name: options.get(name, p.default) for name, p in parameters.items()
+                if name not in ("reference", "edited")}
+    settings.update(version=DETECTOR_VERSION, min_nodes_default={str(k): v for k, v in MIN_NODES.items()},
+                    shared_node_fraction=SHARED_NODE_FRACTION, mad_to_sigma=MAD_TO_SIGMA)
+    return settings
+
+
+@dataclass
+class EditTokens:
+    """Change tokens in the reference design's frame (see the module docstring)."""
+
+    anchor: np.ndarray  # (M, 3) mm, on the reference boundary
+    offset: np.ndarray  # (M, 3) mm, anchor + offset is on the edited boundary
+    side: np.ndarray    # (M,) int8, 0 = a reference node, 1 = an edited node
+    node: np.ndarray    # (M,) int64, the token's node on its own side (boundary index, or mesh row from mesh_tokens)
+
+    def __len__(self):
+        return len(self.side)
+
+
+def edit_tokens(reference: Surface, edited: Surface, on_reference: ChangeDetection,
+                on_edited: ChangeDetection) -> EditTokens:
+    """Tokens of every changed node: the reference side's first, each side in node order."""
+    r, e = np.flatnonzero(on_reference.changed), np.flatnonzero(on_edited.changed)
+    return EditTokens(
+        anchor=np.concatenate((reference.points[r], on_edited.closest[e])),
+        offset=np.concatenate((on_reference.closest[r] - reference.points[r], on_edited.displacement[e])),
+        side=np.concatenate((np.zeros(len(r), np.int8), np.ones(len(e), np.int8))),
+        node=np.concatenate((r, e)).astype(np.int64))
+
+
+def mesh_tokens(reference_points, reference_elements, edited_points, edited_elements, kind: str = "auto",
+                **options) -> EditTokens:
+    """edit_tokens of two meshes' boundaries; ``node`` is the mesh row on the token's side."""
+    return boundary_tokens(*mesh_boundary(reference_points, reference_elements, kind),
+                           *mesh_boundary(edited_points, edited_elements, kind), **options)
+
+
+def boundary_tokens(reference: Surface, reference_nodes, edited: Surface, edited_nodes, **options) -> EditTokens:
+    """edit_tokens of two boundaries from mesh_boundary; ``node`` is the mesh row on the token's side."""
+    tokens = edit_tokens(reference, edited, *detect_edit(reference, edited, **options))
+    on_reference = tokens.side == 0
+    rows = np.empty_like(tokens.node)
+    rows[on_reference] = reference_nodes[tokens.node[on_reference]]
+    rows[~on_reference] = edited_nodes[tokens.node[~on_reference]]
+    tokens.node = rows
+    return tokens
+
+
+def change_record(tokens: EditTokens) -> dict:
+    """The model's change record (deviator "edit" tokens) of ``tokens``.
+
+    "static" (M, 6) float32: anchor x, y, z and offset dx, dy, dz in mm (z = 0 for a 2D
+    section); "side" (M,) int8; "rows" (M,) int64: ``node`` of an edited-side token (its
+    row in the edited mesh), -1 for a reference-side token (a node of the reference only).
+    """
+    return {"static": np.concatenate((tokens.anchor, tokens.offset), axis=1).astype(np.float32),
+            "side": tokens.side.astype(np.int8), "rows": np.where(tokens.side == 1, tokens.node, -1).astype(np.int64)}
+
+
+def mesh_change(reference_points, reference_elements, edited_points, edited_elements, kind: str = "auto",
+                **options) -> dict:
+    """change_record of an edited mesh against the reference mesh (domain boundaries)."""
+    return change_record(mesh_tokens(reference_points, reference_elements, edited_points, edited_elements, kind,
+                                     **options))
+
+
+def surface_change(reference: Surface, edited: Surface, **options) -> dict:
+    """change_record of two surfaces; "rows" are the edited surface's node indices (the mesh
+    rows when the surface is a shell mesh's own elements on all its nodes, as the hood's)."""
+    return change_record(edit_tokens(reference, edited, *detect_edit(reference, edited, **options)))
 
 
 def detect_mesh_edit(reference_points, reference_elements, edited_points, edited_elements,

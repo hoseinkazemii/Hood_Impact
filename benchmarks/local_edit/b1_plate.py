@@ -60,7 +60,7 @@ DESIGNS = [  # name, edit, holes (h0..h4 = row 1 low/high, centre, row 3 low/hig
 ]
 
 
-def base_mesh():
+def base_mesh(size_fine=SIZE_FINE, size_coarse=SIZE_COARSE):
     """Quad mesh of the plate with the BASE holes: xyz (N, 2), quads (E, 4) counter-clockwise."""
     import gmsh
     gmsh.initialize()
@@ -73,7 +73,7 @@ def base_mesh():
     occ.synchronize()
     field = gmsh.model.mesh.field
     box = field.add("Box")
-    for key, value in (("VIn", 2 * SIZE_FINE), ("VOut", 2 * SIZE_COARSE), ("XMin", BAND[0]), ("XMax", BAND[1]),
+    for key, value in (("VIn", 2 * size_fine), ("VOut", 2 * size_coarse), ("XMin", BAND[0]), ("XMax", BAND[1]),
                        ("YMin", -1.0), ("YMax", W + 1.0), ("Thickness", 20.0)):
         field.setNumber(box, key, value)
     field.setAsBackgroundMesh(box)

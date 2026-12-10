@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from mesh_design_change import STATIC_CHANNELS, DesignChangeHistoryNet, DesignChangeTable, change_displacement_rms
+from deviator import STATIC_CHANNELS, Deviator, DesignChangeTable, change_displacement_rms
 from mesh_impact_history import MeshImpactHistoryNet, saved_model_kwargs
 from toy_local_edits import training_args, write_dataset
 
@@ -33,11 +33,11 @@ class EditTokenTests(unittest.TestCase):
             self.table.register(mesh, design)
         self.impact = torch.tensor([[0.2, -0.3], [0.2, -0.3], [-0.5, 0.4]])
 
-    def model(self, cls=DesignChangeHistoryNet, **kwargs):
+    def model(self, cls=Deviator, **kwargs):
         torch.manual_seed(11)
         model = cls(**KWARGS, **kwargs).eval()
         model.set_coordinate_scalers([10, -20, 5], [100, 50, 25], [0, 0], [100, 100])
-        if cls is DesignChangeHistoryNet:
+        if cls is Deviator:
             model.design_changes = self.table
         return model
 
@@ -80,7 +80,7 @@ class EditTokenTests(unittest.TestCase):
 
 class RemovedReferenceResponseTests(unittest.TestCase):
     def test_model_has_no_response_input(self):
-        model = DesignChangeHistoryNet(**KWARGS, design_change_features="edit")
+        model = Deviator(**KWARGS, design_change_features="edit")
         self.assertFalse(any("reference" in key for key in model.state_dict()))
         with self.assertRaises(TypeError):
             MeshImpactHistoryNet(**KWARGS, reference_response=True)
@@ -103,6 +103,7 @@ def train(root, run_dir):
 class LocalEditTrainingTest(unittest.TestCase):
     def test_geometry_only_training_never_reads_the_base_response(self):
         from local_edits_data import LocalEditGeometry
+        from deviator import DETECTOR_FILE, DesignChangeDetector
         from train_mesh_impact_history import HistoryPredictor, parse_args
 
         with self.assertRaises(SystemExit):
@@ -118,12 +119,16 @@ class LocalEditTrainingTest(unittest.TestCase):
                 self.assertNotIn("reference_response", saved["architecture"]["kwargs"])
                 self.assertNotIn("reference_response", saved)
                 self.assertFalse((run_dir / "reference_responses.npz").exists())
-                self.assertAlmostEqual(saved["design_change"]["edit_displacement_scale_mm"],
-                                       float(np.sqrt((4 + 9 + 1) / 3)), places=5)
-
-                predictor = HistoryPredictor.from_run(run_dir)
+                # The RMS offset length of the training designs' (N1, N2) detected tokens, found by the
+                # run's own saved detector.
                 geometry, _, _ = LocalEditGeometry.from_manifest(root / "manifest_local_edits.csv",
                                                                  root / "inp_files")
+                detector = DesignChangeDetector.load(run_dir / DETECTOR_FILE)
+                changes = {d: detector.detect(geometry.mesh(d), geometry.cells(d)) for d in (1, 2)}
+                self.assertAlmostEqual(saved["design_change"]["edit_displacement_scale_mm"],
+                                       change_displacement_rms(changes, [1, 2]), places=5)
+
+                predictor = HistoryPredictor.from_run(run_dir)
                 # 250 mm: an impact point no design was simulated at.
                 run_predictions = np.stack([predictor.predict(geometry.mesh(4), [x, 0.5]) for x in (200.0, 250.0)])
                 self.assertEqual(run_predictions.shape, (2, 8))

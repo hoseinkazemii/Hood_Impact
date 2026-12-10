@@ -10,42 +10,27 @@ import pandas as pd
 
 from local_edit_metrics import local_edit_report
 from local_edits_data import (
-    LocalEditGeometry, base_reference_curves, load_design_changes, load_local_edit_data,
-    sample_design, sample_location, sample_number,
+    LocalEditGeometry, base_reference_curves, load_local_edit_data, sample_design, sample_location, sample_number,
 )
-from mesh_design_change import register_design_changes
+from deviator import DesignChangeDetector, change_summary, register_design_changes
 from train_mesh_impact_history import build_config, parse_args
 from utils.utils import DataPreprocessor
 
-# Headform (1-3), inner panel (20-23) and outer skin (10-12), interleaved.
-DECK = """*HEADING
-*NODE
-1, 0.0, 0.0, 90.0
-2, 1.0, 0.0, 90.0
-20, 0.0, 0.0, 0.0
-10, 0.0, 0.0, 5.0
-21, 1.0, 0.0, 0.0
-3, 0.0, 1.0, 90.0
-11, 1.0, 0.0, 5.0
-22, 1.0, 1.0, 0.0
-12, 1.0, 1.0, 5.0
-23, 0.0, 1.0, 0.0
-*ELEMENT, TYPE=S3R
-100, 1, 2, 3
-200, 10, 11, 12
-*ELEMENT, TYPE=S4
-300, 20, 21, 22, 23
-*ELSET, ELSET="Rigid Body1_2-1-3"
-100
-*ELSET, ELSET="Hood_Outer-1-2"
-200
-*ELSET, ELSET="Hood_Inner-1-2"
-300
-"""
+from toy_local_edits import FIRST_LABEL, INNER_PANEL, block, deck_text
+
+# Headform, a 6 x 6 inner-panel grid and outer skin, interleaved (tests/toy_local_edits.py).
+DECK = deck_text()
 TIMES = np.linspace(0.0, 0.007, 8)
 # run, design, location; design 6 has 3 locations here, the edits 2 each.
 RUNS = [(1, "D6", 1), (2, "D6", 2), (3, "D6", 3), (4, "N1", 1), (5, "N1", 2), (6, "N2", 1), (7, "N2", 2)]
-CHANGES = {"N1": [(21, 1.0, 0.0, 0.0, 2.0)], "N2": [(22, 1.0, 1.0, 0.0, 3.0), (23, 0.0, 1.0, 0.0, 1.0)]}
+CHANGES = {"N1": block(0, 0, 2.0), "N2": block(2, 2, 3.0)}  # 4 x 4 node blocks of the inner panel
+
+
+def edited(design):
+    mesh = INNER_PANEL.copy()
+    for label, *_, dz in CHANGES[design]:
+        mesh[label - FIRST_LABEL, 2] += dz
+    return mesh
 
 
 def curve(run):
@@ -100,12 +85,9 @@ class LocalEditDataTest(unittest.TestCase):
         data = DataPreprocessor.load_all_data(preprocessor_for(self.root))
         self.assertEqual(data["run_numbers"], [143, 144, 285, 286])
         self.assertEqual(data["source_runs"], [4, 5, 6, 7])
-        base = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)
-        expected_n1, expected_n2 = base.copy(), base.copy()
-        expected_n1[1, 2] = 2.0
-        expected_n2[2, 2], expected_n2[3, 2] = 3.0, 1.0
-        np.testing.assert_array_equal(data["mesh_geometries"][0], expected_n1)
-        np.testing.assert_array_equal(data["mesh_geometries"][2], expected_n2)
+        np.testing.assert_array_equal(data["mesh_geometries"][0], edited("N1"))
+        np.testing.assert_array_equal(data["mesh_geometries"][2], edited("N2"))
+        self.assertEqual(float(data["mesh_geometries"][2][14, 2]), 3.0)  # grid point (2, 2): node 34, row 14
         # One shared, read-only mesh per design.
         self.assertIs(data["mesh_geometries"][0], data["mesh_geometries"][1])
         self.assertFalse(data["mesh_geometries"][0].flags.writeable)
@@ -133,17 +115,28 @@ class LocalEditDataTest(unittest.TestCase):
         self.assertEqual(data["run_numbers"][:3], [1, 2, 3])
 
     def test_change_tables_register_against_the_meshes(self):
-        changes, report = load_design_changes(self.root / "manifest_local_edits.csv", self.root / "inp_files", [1, 2])
-        np.testing.assert_array_equal(changes[2]["rows"], [2, 3])
-        np.testing.assert_array_equal(changes[2]["node_ids"], [22, 23])
-        np.testing.assert_allclose(changes[2]["static"][:, :3], [[1, 1, 0], [0, 1, 0]])
-        np.testing.assert_allclose(changes[2]["static"][:, 5], [3.0, 1.0])
-        self.assertEqual(report["designs"]["N2"]["change_nodes"], 2)
+        # Step 1 of the model: its detector, with design 6's inner panel as the reference, finds every design's
+        # change nodes while registering the loaded runs.
+        geometry, _, _ = LocalEditGeometry.from_manifest(self.root / "manifest_local_edits.csv", self.root / "inp_files")
         data = load_local_edit_data(preprocessor_for(self.root))
-        model = SimpleNamespace(design_changes=None)
-        summary = register_design_changes(model, changes, data["mesh_geometries"],
-                                          [sample_design(s) for s in data["run_numbers"]], lambda mesh: mesh)
-        self.assertEqual(summary["registered_hoods"], 2)
+        model = SimpleNamespace(design_changes=None,
+                                change_detector=DesignChangeDetector(geometry.base_xyz, geometry.faces, kind="shell"))
+        changes, summary = register_design_changes(model, data["mesh_geometries"],
+                                                   [sample_design(s) for s in data["run_numbers"]], lambda mesh: mesh,
+                                                   geometry.cells)
+        report = change_summary(changes, lambda d: f"N{d}")
+        # Detected without node IDs: the 16 lifted design-6 nodes and the 16 lifted N2 nodes.
+        change, lifted = changes[2], sorted(label - FIRST_LABEL for label, *_ in CHANGES["N2"])
+        base_side, own = change["side"] == 0, change["side"] == 1
+        np.testing.assert_array_equal(change["rows"][own], lifted)
+        self.assertTrue((change["rows"][base_side] == -1).all())
+        np.testing.assert_allclose(change["static"][base_side, :3], INNER_PANEL[lifted])
+        np.testing.assert_allclose(change["static"][own, :3] + change["static"][own, 3:], edited("N2")[lifted],
+                                   atol=1e-5)
+        self.assertTrue((change["static"][:, 5] > 0).all())  # every offset points up, as the edit
+        self.assertEqual((report["N2"]["reference_side"], report["N2"]["design_side"]), (16, 16))
+        self.assertEqual(summary["registered_meshes"], 2)
+        self.assertTrue(summary["tokens"].startswith("detected"))
         self.assertEqual(model.design_changes.lookup(np.asarray(data["mesh_geometries"][2])), 1)
 
     def test_change_table_must_match_the_base_deck(self):

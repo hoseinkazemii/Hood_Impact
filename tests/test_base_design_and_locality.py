@@ -21,11 +21,11 @@ import numpy as np
 import pandas as pd
 import torch
 
-from mesh_design_change import (
-    STATIC_CHANNELS, DesignChangeHistoryNet, DesignChangeTable, change_displacement_rms, saved_design_change_kwargs,
+from deviator import (
+    STATIC_CHANNELS, Deviator, DesignChangeTable, change_displacement_rms, saved_deviator_kwargs,
 )
 from mesh_impact_history import MeshImpactHistoryNet
-from toy_local_edits import training_args, write_dataset
+from toy_local_edits import FIRST_LABEL, inner_label, training_args, write_dataset
 
 KWARGS = dict(width=16, num_heads=4, num_latents=4, latent_layers=1, temporal_layers=2, dropout=0.0,
               neighborhood_layers=0)
@@ -52,12 +52,12 @@ class ChangeLocalityTests(unittest.TestCase):
         for design, mesh in enumerate(self.meshes):
             self.table.register(mesh, design)
 
-    def model(self, cls=DesignChangeHistoryNet, **kwargs):
+    def model(self, cls=Deviator, **kwargs):
         torch.manual_seed(11)
         model = cls(**KWARGS, **kwargs).eval()
         # Mesh and impact both in units of 100 mm about the origin.
         model.set_coordinate_scalers([0, 0, 0], [100, 100, 100], [0, 0], [100, 100])
-        if cls is DesignChangeHistoryNet:
+        if cls is Deviator:
             model.design_changes = self.table
             model.set_change_displacement_scale(6.0)
         return model
@@ -88,13 +88,13 @@ class ChangeLocalityTests(unittest.TestCase):
         self.assertNotIn("change_log_rate", plain.state_dict())
         # Saved configs without the key (every run before 2026-11-28) rebuild without locality.
         for version in (1, 2):
-            kwargs = saved_design_change_kwargs({"design_change_features": "edit", **({} if version == 2 else {
+            kwargs = saved_deviator_kwargs({"design_change_features": "edit", **({} if version == 2 else {
                 "impact_conditioning": "film", "time_encoding": "fourier", "pooling_query_residual": False,
                 "pool_impactor_nodes": False, "design_change_layers": 0,
                 "design_change_displacement_gate": False})}, format_version=version)
-            self.assertFalse(DesignChangeHistoryNet(**KWARGS, **kwargs).change_locality)
+            self.assertFalse(Deviator(**KWARGS, **kwargs).change_locality)
         with self.assertRaises(ValueError):
-            DesignChangeHistoryNet(**KWARGS, change_locality="yes")
+            Deviator(**KWARGS, change_locality="yes")
 
     def test_far_edit_adds_nothing_and_a_near_edit_acts(self):
         backbone, local = self.pair(math.log(50.0))
@@ -179,6 +179,15 @@ class TrainingOnTheBaseDesignTest(unittest.TestCase):
             geometry, _, _ = LocalEditGeometry.from_manifest(root / "manifest_local_edits.csv", root / "inp_files")
             for design in (0, 4):
                 self.assertTrue(np.isfinite(predictor.predict(geometry.mesh(design), [150.0, 0.5])).all())
+            # A hood the run never saw: the model's change-node detector compares it with design 6 on first use.
+            unseen = geometry.mesh(0).copy()
+            unseen[[inner_label(i, j) - FIRST_LABEL for i in range(1, 5) for j in range(1, 5)], 2] += 1.0
+            with self.assertRaisesRegex(ValueError, "pass its cells"):
+                predictor.predict(unseen, [150.0, 0.5])
+            designs = len(predictor.model.design_changes.designs)
+            self.assertTrue(np.isfinite(predictor.predict(unseen, [150.0, 0.5], cells=geometry.cells(0))).all())
+            self.assertEqual(len(predictor.model.design_changes.designs), designs + 1)
+            self.assertEqual(int(predictor.model.design_changes.counts[-1]), 32)
 
             # A resume keeps the option; design 6 can never be held out.
             resumed = parse_args(["--resume-from", str(run_dir), "--output-dir", str(directory / "resumed"),
@@ -229,7 +238,7 @@ class BenchmarkLayoutTest(unittest.TestCase):
                 mean, scale = stacked.mean(0), np.maximum(stacked.std(0), 1e-6)
                 torch.manual_seed(2)
                 backbone = MeshImpactHistoryNet(**KWARGS).eval()
-                model = DesignChangeHistoryNet(**KWARGS).eval()  # change_locality off: one fixed load
+                model = Deviator(**KWARGS).eval()  # change_locality off: one fixed load
                 model.load_state_dict(backbone.state_dict(), strict=False)
                 randomize_readouts(model)
                 for net in (backbone, model):

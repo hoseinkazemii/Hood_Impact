@@ -1,8 +1,18 @@
-"""Train the mesh-change attention model (DesignChangeHistoryNet) on the local-edit dataset.
+"""Train Deviator, or a literature baseline, on the local-edit dataset.
 
 Inputs are the hood geometry (the design-6 inner panel with each design's
 edited nodes) and the impact location; the target is the acceleration history.
 No simulated response is ever a network input.
+
+``--model deviator`` (default) is this work: its node encoder and its change path
+(change-node detection and a readout of the changed nodes; deviator.py).
+``--model transolver|geotransolver|meshgraphnet`` trains a literature baseline
+(baseline_models.py): the same network with the baseline's node encoder, no
+change path, and the same impact conditioning. Its options go in
+``--model-options`` (JSON, PhysicsNeMo's names); Deviator's own options
+(``--neighborhood-*``, ``--design-change-features``, ``--change-locality``,
+``--change-path``) are refused for a baseline. ``--change-path false`` trains the
+ablation, Deviator without its change path.
 
 Design 6, the unedited base hood, is by default not trained on: its true curves
 are read only after training, as the reference the edit effects are measured
@@ -38,25 +48,33 @@ import wandb
 
 from local_edit_metrics import local_edit_log_values, local_edit_report, time_window_metrics, write_local_edit_report
 from local_edits_data import (
-    BASE_DESIGN, BASE_DESIGN_ID, base_reference_curves, design_name, load_design_changes, load_manifest,
-    sample_design, sample_location,
+    BASE_DESIGN, BASE_DESIGN_ID, LocalEditGeometry, base_reference_curves, design_name, sample_design,
+    sample_location,
 )
-from mesh_design_change import (
-    CHANGE_FEATURES, TABLE_FILE, DesignChangeHistoryNet, DesignChangeTable, change_displacement_rms,
-    register_design_changes, saved_design_change_kwargs,
+from baseline_models import (
+    BASELINE_MODELS, BASELINE_NAMES, GRAPH_FILE, MeshEdgeTable, register_mesh_graphs, resolve_baseline_options,
 )
+from deviator import (
+    CHANGE_FEATURES, DETECTOR_FILE, TABLE_FILE, DesignChangeDetector, DesignChangeTable, Deviator,
+    change_displacement_rms, change_summary, register_design_changes, saved_deviator_kwargs,
+)
+from mesh_impact_history import MeshImpactHistoryNet, saved_model_kwargs
 from mesh_neighborhood import default_neighbor_cache_directory, prepare_model_neighbor_graphs
 from utils.utils import (
     CHECKPOINT_NAME, LAST_CHECKPOINT_NAME, Config, DataPreprocessor, Evaluator, Trainer, create_data_loaders,
     set_seed,
 )
 
-ARCHITECTURE = "DesignChangeHistoryNet"
+# --model: Deviator (this work) or a literature baseline, and its name in config.json.
+MODELS = ("deviator", *BASELINE_MODELS)
+ARCHITECTURE_NAMES = {"deviator": "Deviator", **BASELINE_NAMES}
+# Runs saved before 2026-12-10 call Deviator by its earlier class name.
+LEGACY_ARCHITECTURE_NAMES = {"DesignChangeHistoryNet": "deviator"}
 # config.json format. 2 (since 2026-11-27) lists exactly the current model options;
 # runs of version 1 still resume and reload (mesh_impact_history.saved_model_kwargs).
 CONFIG_FORMAT_VERSION = 2
-# The configuration of run_mesh_change_local_edits_delta.sbatch.
-MODEL_DEFAULTS = {
+# The shared network, the same for every model: impact-conditioned pooling, latent mixing, time decoder.
+SHARED_MODEL_DEFAULTS = {
     "width": 128,
     "num_heads": 4,
     "num_latents": 256,
@@ -69,9 +87,13 @@ MODEL_DEFAULTS = {
     "fourier_num_frequencies": 6,
     "fourier_min_frequency_hz": 20.0,
     "fourier_max_frequency_hz": 640.0,
+}
+# Deviator only: its node encoder (attention over each node's neighborhood_k nearest
+# neighbours) and its change path (deviator.py).
+DEVIATOR_DEFAULTS = {
     "neighborhood_layers": 2,
     "neighborhood_k": 256,
-    # 0 = kNN offsets in units of the mesh's median distance to the k-th
+    # 0 = neighbour offsets in units of the mesh's median distance to the k-th
     # neighbour (since 2026-11-22; earlier runs used a fixed 20 mm).
     "neighborhood_scale_mm": 0.0,
     "neighborhood_chunk_size": 1024,
@@ -79,9 +101,18 @@ MODEL_DEFAULTS = {
     # 2026-11-24) or the position after the edit ("xyz").
     "design_change_features": "edit",
     # Learned per-head fall-off of the change readouts' attention with a change
-    # node's distance from the impact point (mesh_design_change.py, 2026-11-28).
+    # node's distance from the impact point (deviator.py, 2026-11-28). Off: no gain in
+    # the 3-seed test of 2026-11-28 (default = run 24537698), and it is the one place
+    # Deviator would read the impact location outside the shared pooling.
     "change_locality": False,
+    # The change path: change-node detection and the change readouts. False is the
+    # ablation, Deviator without it (2026-12-10).
+    "change_path": True,
 }
+# The configuration of run_mesh_change_local_edits_delta.sbatch (Deviator). model_options:
+# a baseline's options (JSON, PhysicsNeMo's names; omitted keys take PhysicsNeMo's
+# defaults, and config.json stores them all).
+MODEL_DEFAULTS = {"model": "deviator", "model_options": {}, **SHARED_MODEL_DEFAULTS, **DEVIATOR_DEFAULTS}
 # Test N54 and validation N55: the strongest, most repeatable edit effects.
 DEFAULT_TEST_DESIGNS = (54,)
 DEFAULT_VAL_DESIGNS = (55,)
@@ -102,6 +133,99 @@ def parse_bool(text):
     if value in ("false", "0", "no"):
         return False
     raise argparse.ArgumentTypeError(f"expected true or false; got {text!r}")
+
+
+def parse_json_object(text):
+    """A JSON object given on the command line, e.g. '{"n_layers": 2, "slice_num": 64}'."""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as error:
+        raise argparse.ArgumentTypeError(f"not valid JSON: {error}") from None
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return value
+
+
+def add_model_arguments(parser, defaults):
+    """One option per model setting of ``defaults`` (MODEL_DEFAULTS or the benchmark trainer's)."""
+    for key, default in defaults.items():
+        option = f"--{key.replace('_', '-')}"
+        if key == "design_change_features":
+            parser.add_argument(option, choices=CHANGE_FEATURES, default=default)
+        elif key == "model":
+            parser.add_argument(option, choices=MODELS, default=default,
+                                help="deviator (this work) or a literature baseline (baseline_models.py)")
+        elif key == "model_options":
+            parser.add_argument(option, type=parse_json_object, default=dict(default), metavar="JSON",
+                                help="a baseline's options, PhysicsNeMo's names, e.g. '{\"n_layers\": 4}'")
+        elif isinstance(default, bool):
+            parser.add_argument(option, type=parse_bool, default=default, metavar="{true,false}")
+        else:
+            parser.add_argument(option, type=type(default), default=default)
+
+
+def apply_model_arguments(args, parser, argv):
+    """Check the options against --model, and resolve a baseline's --model-options (PhysicsNeMo defaults filled in)."""
+    if args.model == "deviator":
+        if args.model_options:
+            parser.error("--model-options sets a baseline's options; Deviator's are its own flags")
+        if args.change_locality and not args.change_path:
+            parser.error("--change-locality acts on the change readouts; it needs --change-path true")
+        return
+    explicit = {token.split("=", 1)[0] for token in argv if token.startswith("--")}
+    given = sorted(option for option in explicit if option[2:].replace("-", "_") in DEVIATOR_DEFAULTS)
+    if given:
+        parser.error(f"{', '.join(given)}: Deviator's own options (its node encoder and change path); "
+                     f"--model {args.model} has neither")
+    try:
+        args.model_options = resolve_baseline_options(args.model, args.model_options)
+    except ValueError as error:
+        parser.error(str(error))
+
+
+def model_kwargs(args):
+    """Constructor kwargs of ``args.model``: the shared network's options, then Deviator's own or the baseline's."""
+    shared = {key: getattr(args, key) for key in SHARED_MODEL_DEFAULTS}
+    if args.model == "deviator":
+        return {**shared, **{key: getattr(args, key) for key in DEVIATOR_DEFAULTS}}
+    return {**shared, "node_encoder": args.model, "node_encoder_options": dict(args.model_options)}
+
+
+def build_model(model, kwargs):
+    """Deviator, or a baseline: the shared network with the baseline's node encoder and no change path."""
+    return Deviator(**kwargs) if model == "deviator" else MeshImpactHistoryNet(**kwargs)
+
+
+def model_title(model, kwargs):
+    """The model's name for logs and plots."""
+    name = ARCHITECTURE_NAMES[model]
+    return name if kwargs.get("change_path", True) else f"{name} without its change path (ablation)"
+
+
+def saved_model(saved):
+    """(model, constructor kwargs) of a saved config.json."""
+    name = saved.get("architecture", {}).get("name")
+    model = {title: key for key, title in ARCHITECTURE_NAMES.items()}.get(name) or LEGACY_ARCHITECTURE_NAMES.get(name)
+    if model is None or saved.get("format_version") not in (1, 2):
+        raise ValueError(f"Not a saved run of {sorted(ARCHITECTURE_NAMES.values())} (architecture {name!r}, "
+                         f"format_version {saved.get('format_version')!r})")
+    kwargs, version = saved["architecture"]["kwargs"], saved["format_version"]
+    if model == "deviator":
+        return model, saved_deviator_kwargs(kwargs, format_version=version)
+    kwargs = saved_model_kwargs(kwargs, format_version=version)
+    if kwargs.get("node_encoder") != model:
+        raise ValueError(f"A saved {name} run must have node_encoder={model!r}; got {kwargs.get('node_encoder')!r}")
+    return model, kwargs
+
+
+def model_arguments(model, kwargs):
+    """The model settings (MODEL_DEFAULTS keys) that rebuild constructor ``kwargs`` of ``model``."""
+    kwargs = dict(kwargs)
+    options = {}
+    if model != "deviator":
+        kwargs.pop("node_encoder")
+        options = kwargs.pop("node_encoder_options")
+    return {"model": model, "model_options": options, **kwargs}
 
 
 def parse_args(argv=None):
@@ -125,16 +249,10 @@ def parse_args(argv=None):
     parser.add_argument("--train-on-base-design", type=parse_bool, default=False, metavar="{true,false}",
                         help="Also train on design 6, the unedited base hood (its 142 runs, no change nodes). "
                              "It is never held out or scored as an edit.")
-    for key, default in MODEL_DEFAULTS.items():
-        option = f"--{key.replace('_', '-')}"
-        if key == "design_change_features":
-            parser.add_argument(option, choices=CHANGE_FEATURES, default=default)
-        elif isinstance(default, bool):
-            parser.add_argument(option, type=parse_bool, default=default, metavar="{true,false}")
-        else:
-            parser.add_argument(option, type=type(default), default=default)
+    add_model_arguments(parser, MODEL_DEFAULTS)
     parser.add_argument("--output-dir", help="New run directory; defaults to runs/mesh_impact_history/<timestamp>.")
-    parser.add_argument("--neighbor-cache-dir", help="Shared persistent kNN directory; defaults to neighbor_graphs beside inp_files.")
+    parser.add_argument("--neighbor-cache-dir", help="Shared persistent neighbor-graph directory (Deviator's node "
+                                                     "encoder); defaults to neighbor_graphs beside inp_files.")
     parser.add_argument("--resume-from", help="Prior run directory (latest, else best checkpoint) or checkpoint file; writes a new run.")
     parser.add_argument(
         "--wandb-mode", choices=["disabled", "offline", "online"],
@@ -149,6 +267,7 @@ def parse_args(argv=None):
     # argparse does not check a default (here from WANDB_MODE) against choices.
     if args.wandb_mode not in ("disabled", "offline", "online"):
         parser.error("WANDB_MODE must be disabled, offline, or online; override it with --wandb-mode")
+    apply_model_arguments(args, parser, sys.argv[1:] if argv is None else argv)
     if args.resume_from:
         restore_resume_arguments(args, parser, sys.argv[1:] if argv is None else argv)
     return args
@@ -168,23 +287,25 @@ def restore_resume_arguments(args, parser, argv):
             if best_count > latest_count:
                 source = best
     source_dir = source.parent
+    if not (source_dir / "config.json").is_file():
+        parser.error(f"Missing resume artifact: {source_dir / 'config.json'}")
+    saved = json.loads((source_dir / "config.json").read_text(encoding="utf-8"))
+    try:
+        model, kwargs = saved_model(saved)
+    except ValueError as error:
+        parser.error(f"Resume requires a local-edit run of this trainer: {error}")
+    if saved["data"].get("data_format") != "localedits":
+        parser.error("Resume requires a local-edit run")
+    # Only Deviator's change path saves the change nodes it read.
+    tables = (TABLE_FILE,) if model == "deviator" and kwargs.get("change_path", True) else ()
     for path in (source, *(source_dir / name for name in
-                          ("config.json", "splits.json", "scalers.joblib", "prediction_times.npy", TABLE_FILE))):
+                          ("splits.json", "scalers.joblib", "prediction_times.npy", *tables))):
         if not path.is_file():
             parser.error(f"Missing resume artifact: {path}")
-    saved = json.loads((source_dir / "config.json").read_text(encoding="utf-8"))
-    if (saved.get("format_version") not in (1, 2) or saved.get("architecture", {}).get("name") != ARCHITECTURE
-            or saved["data"].get("data_format") != "localedits"):
-        parser.error(f"Resume requires a local-edit {ARCHITECTURE} run")
     if saved["training"].get("loss", "normalized_acceleration_mse") != "normalized_acceleration_mse":
         parser.error("This checkpoint used a different training objective; start a fresh acceleration-MSE run")
     splits = json.loads((source_dir / "splits.json").read_text(encoding="utf-8"))
-    try:
-        model_kwargs = saved_design_change_kwargs(saved["architecture"]["kwargs"],
-                                                  format_version=saved["format_version"])
-    except ValueError as error:
-        parser.error(str(error))
-    settings = {**MODEL_DEFAULTS, **model_kwargs,
+    settings = {**MODEL_DEFAULTS, **model_arguments(model, kwargs),
                 **{key: saved["training"][key] for key in ("batch_size", "weight_decay", "seed")},
                 "epochs": saved["training"]["num_epochs"],
                 "lr": saved["training"]["learning_rate"],
@@ -291,7 +412,8 @@ def resolve_splits(data, test_designs, val_designs):
     return split
 
 
-def resolved_config(config, args, model_kwargs, prediction_grid):
+def resolved_config(config, args, kwargs, prediction_grid):
+    change_path = args.model == "deviator" and args.change_path
     data_config = {"data_format": "localedits",
                    **{key: str(Path(getattr(config, key)).resolve())
                       for key in ("inp_dir", "impact_coords_path", "acceleration_dir")}}
@@ -308,11 +430,14 @@ def resolved_config(config, args, model_kwargs, prediction_grid):
         "train_on_base_design": bool(args.train_on_base_design),
         "base_design": base_use,
         "mesh": "inner panel of one design-6 deck plus dz from design_changes/<design>_changed_nodes.csv",
+        "change_nodes": ("found by Deviator's change-node detector (design_change_detector.npz): each design's "
+                         "inner panel against design 6's, no node IDs" if change_path else
+                         "not detected or read: only Deviator's change path uses change nodes"),
         "samples_file": "local_edit_samples.csv",
     }
     return {
         "format_version": CONFIG_FORMAT_VERSION,
-        "architecture": {"name": ARCHITECTURE, "kwargs": model_kwargs},
+        "architecture": {"name": ARCHITECTURE_NAMES[args.model], "model": args.model, "kwargs": kwargs},
         "data": data_config,
         "preprocessing": {
             "prediction_target": "acceleration",
@@ -427,7 +552,7 @@ def export_predictions(path, dataset, predictions, targets):
     }).to_csv(path, index=False)
 
 
-def export_training_history_plot(history, output_dir):
+def export_training_history_plot(history, output_dir, title="Deviator"):
     """Save training_history.png: train/validation normalized MSE, marking the best epoch."""
     train = np.asarray(history["train_losses"], dtype=np.float64)
     validation = np.asarray(history["val_losses"], dtype=np.float64)
@@ -445,7 +570,7 @@ def export_training_history_plot(history, output_dir):
         ax.axvline(best + 1, color="#686868", linestyle="--", linewidth=1,
                    label=f"Best validation: epoch {best + 1} ({validation[best]:.5f})")
         ax.scatter([best + 1], [validation[best]], color="#dc7014", s=28, zorder=3)
-        ax.set(xlabel="Epoch", ylabel="Normalized acceleration MSE", title=f"{ARCHITECTURE} — training history")
+        ax.set(xlabel="Epoch", ylabel="Normalized acceleration MSE", title=f"{title} — training history")
         ax.set_xlim(1 if len(train) > 1 else 0.5, len(train) if len(train) > 1 else 1.5)
         ax.grid(alpha=0.2)
         ax.legend(frameon=False)
@@ -461,8 +586,10 @@ class HistoryPredictor:
 
     ``predict(mesh_xyz, impact_xy)`` returns acceleration in g at
     ``predictor.time_points``. Optional time points must already be subsampled.
-    A hood that was not part of the training run must first be registered with
-    its change nodes: ``predictor.model.design_changes`` (DesignChangeTable).
+    A hood the run was not trained on may need its cells (``cells``: the inner
+    panel's elements as rows of ``mesh_xyz``): Deviator's change-node detector
+    then compares it with design 6, without node IDs, on first use, and
+    MeshGraphNet reads its mesh edges from them.
     """
 
     def __init__(self, model, preprocessor, time_points, device="cpu"):
@@ -475,16 +602,20 @@ class HistoryPredictor:
     def from_run(cls, output_dir, device="cpu", neighbor_cache_dir=None):
         run_dir = Path(output_dir)
         saved = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
-        if saved.get("format_version") not in (1, 2) or saved.get("architecture", {}).get("name") != ARCHITECTURE:
-            raise ValueError(f"This directory is not a saved {ARCHITECTURE} run")
+        name, kwargs = saved_model(saved)
         preprocessor = DataPreprocessor(SimpleNamespace(**saved["preprocessing"]))
         preprocessor.load_scalers(str(run_dir / "scalers.joblib"))
-        model = DesignChangeHistoryNet(**saved_design_change_kwargs(saved["architecture"]["kwargs"],
-                                                                    format_version=saved["format_version"]))
+        model = build_model(name, kwargs)
         checkpoint = torch.load(run_dir / CHECKPOINT_NAME, map_location="cpu", weights_only=True)
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-        # Only hoods saved with the run are known; DesignChangeTable.register adds others.
-        model.design_changes = DesignChangeTable.load(run_dir / TABLE_FILE)
+        if model.change_path:
+            # The training hoods' change nodes, and the detector that finds a new hood's (runs
+            # before 2026-12-07 saved no detector; they read only their training hoods).
+            model.design_changes = DesignChangeTable.load(run_dir / TABLE_FILE)
+            if (run_dir / DETECTOR_FILE).is_file():
+                model.change_detector = DesignChangeDetector.load(run_dir / DETECTOR_FILE)
+        if model.needs_mesh_edges:
+            model.mesh_graphs = MeshEdgeTable.load(run_dir / GRAPH_FILE)
         if model.neighborhood_blocks:
             stored = (saved.get("neighbor_graph_cache") or {}).get("directory")
             directory = neighbor_cache_dir or (stored if stored and Path(stored).is_dir() else None)
@@ -494,7 +625,7 @@ class HistoryPredictor:
         return cls(model, preprocessor, times, device=device)
 
     @torch.no_grad()
-    def predict(self, mesh_xyz, impact_xy, sampled_time_points=None):
+    def predict(self, mesh_xyz, impact_xy, sampled_time_points=None, cells=None):
         mesh = np.asarray(mesh_xyz, dtype=np.float32)
         impact = np.asarray(impact_xy, dtype=np.float32)
         times = self.time_points if sampled_time_points is None else np.asarray(sampled_time_points, dtype=np.float32)
@@ -512,6 +643,18 @@ class HistoryPredictor:
 
         # Time slicing occurs only while loading training data, never here.
         normalized_mesh = tensor(self.preprocessor.transform_mesh(mesh))
+        if self.model.change_path and (self.model.design_changes is None
+                                       or not self.model.design_changes.known(normalized_mesh)):
+            if cells is None:
+                raise ValueError("This hood is not one the run was trained on: pass its cells (the inner panel's "
+                                 "elements as rows of mesh_xyz) so the change-node detector can compare it "
+                                 "with design 6")
+            self.model.register_design(mesh, cells, normalized_mesh)
+        if self.model.needs_mesh_edges and (self.model.mesh_graphs is None
+                                            or not self.model.mesh_graphs.known(normalized_mesh)):
+            if cells is None:
+                raise ValueError("MeshGraphNet reads the hood's mesh edges: pass its cells")
+            self.model.register_mesh_graph(normalized_mesh, cells)
         if self.model.neighborhood_blocks:
             self.model.neighbor_cache.register_geometry(
                 mesh, normalized_mesh * self.model.mesh_scale, self.model.neighborhood_k,
@@ -527,6 +670,53 @@ class HistoryPredictor:
             batch_size=1,
         )
         return self.preprocessor.inverse_transform_acceleration(prediction.cpu().numpy())
+
+
+def register_change_nodes(model, data, splits, preprocessor, geometry, base_deck, source_dir, output_dir, logger):
+    """Step 1 of Deviator's change path for every loaded design (design 6, when trained on, has none).
+
+    Binds each design's change nodes to the model, sets the edit tokens' scale, saves the
+    table and the detector beside the checkpoint, and returns the report.
+    """
+    design_changes, registration = register_design_changes(
+        model, data["mesh_geometries"], [sample_design(run) for run in data["run_numbers"]],
+        preprocessor.transform_mesh, geometry.cells,
+    )
+    untokened = [design_name(d) for d in registration["designs_without_tokens"] if d != BASE_DESIGN_ID]
+    if untokened:
+        raise ValueError(f"The change-node detector finds no change in {untokened} against design 6")
+    counts = [len(change["static"]) for design, change in design_changes.items() if design != BASE_DESIGN_ID]
+    logger.info("Change nodes (detected): %s edited designs | %s-%s tokens each (median %s)",
+                len(counts), min(counts), max(counts), int(np.median(counts)))
+    report = {
+        "rule": {"change_nodes": "step 1 of Deviator's change path (DesignChangeDetector): each design's inner "
+                                 "panel against design 6's, no node IDs; every changed node of either design",
+                 "token": "anchor on design 6 and offset to the design (mm)",
+                 "displacement_from": f"design 6 ({BASE_DESIGN}), from {base_deck.name}"},
+        "static_channels": ["base_x", "base_y", "base_z", "dx", "dy", "dz"],
+        "designs": change_summary(design_changes, design_name),
+        "base_deck": str(base_deck), "registration": registration,
+    }
+    if source_dir is not None:
+        if not model.design_changes.same_as(DesignChangeTable.load(source_dir / TABLE_FILE)):
+            raise ValueError("The design-change table differs from the resume run's; the decks or scalers changed")
+        source_detector = source_dir / DETECTOR_FILE
+        if source_detector.is_file() and DesignChangeDetector.load(source_detector).signature != \
+                model.change_detector.signature:
+            raise ValueError("The change-node detector differs from the resume run's")
+    if model.design_change_features == "edit":
+        scale = change_displacement_rms(design_changes, splits["train"]["design_ids"])
+        model.set_change_displacement_scale(scale)
+        report["registration"]["edit_displacement_scale_mm"] = scale
+        logger.info("Edit tokens: reference position + displacement / %.3f mm (RMS displacement length "
+                    "of the training designs' moved nodes)", scale)
+    model.design_changes.save(output_dir / TABLE_FILE)
+    model.change_detector.save(output_dir / DETECTOR_FILE)
+    write_json(output_dir / "design_change_nodes.json", report)
+    logger.info("Design-change table: %s designs, tokens %s, row check %.2g mm",
+                len(registration["registered_designs"]), registration["tokens_per_design"],
+                registration["max_row_check_error_mm"])
+    return report
 
 
 def main(argv=None):
@@ -565,27 +755,26 @@ def main(argv=None):
         logger.addHandler(handler)
     run = None
     try:
-        model_kwargs = {key: getattr(args, key) for key in MODEL_DEFAULTS}
-        model = DesignChangeHistoryNet(**model_kwargs)
-        logger.info("%s: %s", ARCHITECTURE, model_kwargs)
+        kwargs = model_kwargs(args)
+        model = build_model(args.model, kwargs)
+        title = model_title(args.model, kwargs)
+        logger.info("%s: %s", title, kwargs)
         if source_dir is not None:
             logger.info("Resume: %s | completed epochs: %s | next epoch: %s/%s",
                         args.resume_from, completed, completed + 1, config.num_epochs)
         logger.info("Output: %s | device: %s | configured time stride: %s", output_dir, config.device, config.time_subsample_stride)
         run = initialize_wandb(
-            args, resolved_config(config, args, model_kwargs, prediction_grid=None), output_dir, logger,
+            args, resolved_config(config, args, kwargs, prediction_grid=None), output_dir, logger,
         )
-        # Every edited design's moved nodes, listed exactly by the generator.
-        manifest = load_manifest(config.impact_coords_path)
-        edited = sorted(manifest.loc[manifest["design"] != BASE_DESIGN, "design_id"].unique())
-        # Design 6 itself, when trained on, is a design with no change nodes.
-        design_changes, design_change_report = load_design_changes(
-            config.impact_coords_path, config.inp_dir,
-            [BASE_DESIGN_ID, *edited] if args.train_on_base_design else edited,
-        )
-        counts = [len(design_changes[design]["rows"]) for design in edited]
-        logger.info("Design-change nodes: %s edited designs | %s-%s moved nodes each | base %s",
-                    len(counts), min(counts), max(counts), design_change_report["base_deck"])
+        geometry, _, base_deck = LocalEditGeometry.from_manifest(config.impact_coords_path, config.inp_dir)
+        if model.change_path:
+            # Step 1 of Deviator's change path: the change-node detector, with design 6's inner panel as reference.
+            model.change_detector = DesignChangeDetector(geometry.base_xyz, geometry.faces, kind="shell")
+            logger.info("Change-node detector: design 6's inner panel (%s nodes, %s elements) from %s | signature %s",
+                        len(geometry.base_xyz), len(geometry.faces), base_deck.name, model.change_detector.signature)
+        else:
+            logger.info("No change path: %s reads the mesh and the impact location only; no change nodes are "
+                        "detected", title)
         preprocessor = DataPreprocessor(config)
         data = preprocessor.load_all_data(include_base=args.train_on_base_design)
         validate_data(data)
@@ -628,21 +817,20 @@ def main(argv=None):
             preprocessor.indentor_scaler.mean_, preprocessor.indentor_scaler.scale_,
         )
         model.set_time_scaler(preprocessor.time_scaler.mean_[0], preprocessor.time_scaler.scale_[0])
-        design_change_report["registration"] = register_design_changes(
-            model, design_changes, data["mesh_geometries"],
-            [sample_design(run) for run in data["run_numbers"]], preprocessor.transform_mesh,
-        )
-        if source_dir is not None and not model.design_changes.same_as(DesignChangeTable.load(source_dir / TABLE_FILE)):
-            raise ValueError("The design-change table differs from the resume run's; the decks or scalers changed")
-        if model.design_change_features == "edit":
-            scale = change_displacement_rms(design_changes, splits["train"]["design_ids"])
-            model.set_change_displacement_scale(scale)
-            design_change_report["registration"]["edit_displacement_scale_mm"] = scale
-            logger.info("Edit tokens: reference position + displacement / %.3f mm (RMS displacement length "
-                        "of the training designs' moved nodes)", scale)
-        model.design_changes.save(output_dir / TABLE_FILE)
-        write_json(output_dir / "design_change_nodes.json", design_change_report)
-        logger.info("Design-change table: %s", design_change_report["registration"])
+        design_change_report = None
+        if model.change_path:
+            design_change_report = register_change_nodes(model, data, splits, preprocessor, geometry, base_deck,
+                                                         source_dir, output_dir, logger)
+        # MeshGraphNet's mesh edges, from the inner panel's elements (one set for every design).
+        mesh_graphs = register_mesh_graphs(model, data["mesh_geometries"],
+                                           [sample_design(run) for run in data["run_numbers"]],
+                                           preprocessor.transform_mesh, geometry.cells)
+        if mesh_graphs is not None:
+            model.mesh_graphs.save(output_dir / GRAPH_FILE)
+            logger.info("Mesh edges: %s designs, %s directed edges", mesh_graphs["registered_designs"],
+                        mesh_graphs["directed_edges"])
+        logger.info("Node encoder %s: %s parameters%s", model.node_encoder, model.node_encoder_parameter_count(),
+                    f" | options {model.node_encoder_options}" if model.node_encoder_options else "")
         first_times = np.asarray(train_dataset.time_arrays[0], dtype=np.float32)
         if source_dir is not None and not np.array_equal(
                 first_times, np.load(source_dir / "prediction_times.npy", allow_pickle=False)):
@@ -675,12 +863,17 @@ def main(argv=None):
                            "use a lower --fourier-max-frequency-hz for this grid", frequencies[-1], nyquist)
         if not matching_grid:
             logger.warning("Loaded runs have different sampled time grids. Default inference uses training run %s; pass sampled_time_points for another already-subsampled grid.", train_dataset.run_numbers[0])
-        saved_config = resolved_config(config, args, model_kwargs, prediction_grid)
-        saved_config["design_change"] = {key: design_change_report[key]
-                                         for key in ("rule", "static_channels", "registration")}
-        saved_config["design_change"]["file"] = "design_change_nodes.json"
-        if model.design_change_features == "edit":
-            saved_config["design_change"]["edit_displacement_scale_mm"] = float(model.change_displacement_scale)
+        saved_config = resolved_config(config, args, kwargs, prediction_grid)
+        if design_change_report is not None:
+            saved_config["design_change"] = {key: design_change_report[key]
+                                             for key in ("rule", "static_channels", "registration")}
+            saved_config["design_change"]["file"] = "design_change_nodes.json"
+            if model.design_change_features == "edit":
+                saved_config["design_change"]["edit_displacement_scale_mm"] = float(model.change_displacement_scale)
+        if mesh_graphs is not None:
+            saved_config["mesh_graphs"] = mesh_graphs
+        saved_config["parameters"] = {"total": sum(p.numel() for p in model.parameters()),
+                                      "node_encoder": model.node_encoder_parameter_count()}
         if source_dir is not None:
             saved_config["training"]["resumed_after_epoch"] = completed
         write_json(output_dir / "config.json", saved_config)
@@ -715,7 +908,7 @@ def main(argv=None):
             "train_mse_normalized": history["train_losses"],
             "validation_mse_normalized": history["val_losses"],
         }).to_csv(output_dir / "training_history.csv", index=False)
-        history_plot = export_training_history_plot(history, output_dir)
+        history_plot = export_training_history_plot(history, output_dir, title)
         logger.info("Saved training history plot: %s", history_plot)
         run.summary["best_epoch"] = int(np.argmin(history["val_losses"])) + 1
         if args.wandb_mode != "disabled":

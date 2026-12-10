@@ -1,6 +1,6 @@
 """ODB -> <name>_results.npz: every history output and nodal field histories (run inside Abaqus).
 
-    abq2025 python extract_odb.py -- <job.odb> <out.npz> [solver status]
+    abq2025 python extract_odb.py -- <job.odb> <out.npz> [solver status] [float16|float32] [max node label]
 
 Fields (every saved frame of the last step):
   nodal variables (U, NT11)        -> field_<VAR>, shape (frames, nodes, components)
@@ -9,6 +9,9 @@ Fields (every saved frame of the last step):
 History: every output of every history region, grouped by variable:
   hist_<VAR> (times, regions), hist_<VAR>_time, hist_<VAR>_regions
 Rows follow node_labels (the deck's node labels; the generators number them 1..N).
+With a max node label only nodes 1..max are kept (B4's three coupling reference
+points come after the mesh nodes), so the rows are exactly the design mesh's nodes.
+Fields are float32 unless "float16" is given. Python 2/3 compatible (Abaqus <= 2023 is py2).
 """
 import sys
 
@@ -26,6 +29,8 @@ def nodal_average(field, lookup, n_nodes):
     for block in subset.bulkDataBlocks:
         rows = lookup[np.asarray(block.nodeLabels, dtype=np.int64)]
         data = np.asarray(block.data, dtype=np.float64).reshape(len(rows), -1)
+        keep = rows >= 0  # nodes past the max node label are not kept
+        rows, data = rows[keep], data[keep]
         if total is None:
             total = np.zeros((n_nodes, data.shape[1]))
         np.add.at(total, rows, data)
@@ -38,6 +43,8 @@ def nodal_values(field, lookup, n_nodes):
     for block in field.bulkDataBlocks:
         rows = lookup[np.asarray(block.nodeLabels, dtype=np.int64)]
         data = np.asarray(block.data, dtype=np.float64).reshape(len(rows), -1)
+        keep = rows >= 0
+        rows, data = rows[keep], data[keep]
         if out is None:
             out = np.zeros((n_nodes, data.shape[1]))
         out[rows] = data
@@ -48,10 +55,13 @@ def main(argv):
     argv = argv[argv.index("--") + 1:] if "--" in argv else argv[1:]
     odb_path, out_path = argv[0], argv[1]
     status = argv[2] if len(argv) > 2 else "unknown"
+    precision = np.float16 if len(argv) > 3 and argv[3] == "float16" else np.float32
+    max_label = int(argv[4]) if len(argv) > 4 else 0
     odb = openOdb(odb_path, readOnly=True)
     instance = odb.rootAssembly.instances[list(odb.rootAssembly.instances.keys())[0]]
-    labels = np.array([node.label for node in instance.nodes], dtype=np.int64)
-    lookup = np.full(labels.max() + 1, -1, dtype=np.int64)
+    every = np.array([node.label for node in instance.nodes], dtype=np.int64)
+    labels = every[every <= max_label] if max_label > 0 else every
+    lookup = np.full(every.max() + 1, -1, dtype=np.int64)
     lookup[labels] = np.arange(len(labels))
     step = odb.steps[list(odb.steps.keys())[-1]]
     out = {"node_labels": labels, "solver_status": np.array(status)}
@@ -69,7 +79,7 @@ def main(argv):
                 stack.append(nodal_values(field, lookup, len(labels)))
             else:
                 stack.append(nodal_average(field, lookup, len(labels)))
-        out["field_" + name] = np.array(stack, dtype=np.float32)
+        out["field_" + name] = np.array(stack, dtype=precision)
         out["field_%s_components" % name] = np.array(list(last[name].componentLabels) or [name])
 
     grouped = {}

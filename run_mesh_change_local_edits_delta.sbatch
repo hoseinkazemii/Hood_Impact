@@ -12,7 +12,7 @@
 #SBATCH --output=mesh_change_local_edits_%j.out
 #SBATCH --error=mesh_change_local_edits_%j.err
 
-# Mesh-change attention model (DesignChangeHistoryNet) on the local-edit dataset,
+# Deviator (deviator.py, the trainer's default --model) on the local-edit dataset,
 # on NCSA Delta. Submit from the repository root on a Delta login node:
 #   cd ~/projects/Hood_Impact && git pull && sbatch run_mesh_change_local_edits_delta.sbatch
 #
@@ -34,8 +34,8 @@
 # location 114. Their two single-beam creases (N69/N70, N71/N72), half-depth
 # creases (N59, N60) and standard-depth cut lines (N4, N50) stay in training.
 #
-# Model (mesh_design_change.py; these are also the trainer's defaults): inner
-# panel (18,182 nodes), 2 kNN neighborhood layers (k=256, offsets in units of
+# Model (deviator.py; these are also the trainer's defaults): inner
+# panel (18,182 nodes), 2 neighborhood-attention layers (k=256, offsets in units of
 # the mesh's median k-th-neighbour distance), 256 pooling tokens that all read
 # the whole hood, FiLM impact conditioning, Fourier time (6 pairs, 20-640 Hz),
 # temporal decoder, change tokens of each design's moved nodes (50-377 nodes,
@@ -57,10 +57,12 @@
 #       sbatch --export=ALL,HOOD_LOCAL_EDITS_CHANGE_FEATURES=xyz run_mesh_change_local_edits_delta.sbatch
 #
 # Options added 2026-11-28 (both off by default, so the default is still run
-# 24537698, the best geometry-only model so far):
+# 24537698, the best geometry-only model so far). Tested 2026-11-28 with seeds
+# 42-44 for each combination (9 runs): neither improved held-out or in-sample
+# edit effects (runs/mesh_impact_history/local_edits/_comparisons/seed_batch_20261128):
 #   HOOD_LOCAL_EDITS_TRAIN_ON_BASE=true    design 6's 142 runs are also training
 #       samples (unedited geometry in, its curve as the target, no change nodes).
-#       Covers the 49 locations no edited design was run at. Never an input,
+#       Covers the 63 locations no edited design was run at (far runs excluded). Never an input,
 #       never held out; edit metrics and baselines still score edited designs only.
 #   HOOD_LOCAL_EDITS_CHANGE_LOCALITY=true  each change-readout head learns how
 #       fast its attention to a moved node falls off with the node's distance

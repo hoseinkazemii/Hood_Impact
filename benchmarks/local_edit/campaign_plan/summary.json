@@ -1,0 +1,227 @@
+{
+  "benchmarks": {
+    "B1": {
+      "designs": {
+        "base": 1,
+        "train": 8192,
+        "val": 512,
+        "test": 512,
+        "ood_combo": 256,
+        "ood_extent": 256,
+        "siblings": 320
+      },
+      "runs": {
+        "base": 1,
+        "train": 8192,
+        "val": 512,
+        "test": 512,
+        "ood_combo": 256,
+        "ood_extent": 256,
+        "siblings": 320
+      },
+      "runs_total": 10049,
+      "draws": {
+        "train": {
+          "tried": 14517,
+          "rule": 3520,
+          "duplicate": 0,
+          "quality": 2805
+        },
+        "val": {
+          "tried": 924,
+          "rule": 227,
+          "duplicate": 1,
+          "quality": 184
+        },
+        "test": {
+          "tried": 921,
+          "rule": 231,
+          "duplicate": 0,
+          "quality": 178
+        },
+        "ood_combo": {
+          "tried": 960,
+          "rule": 476,
+          "duplicate": 0,
+          "quality": 228
+        },
+        "ood_extent": {
+          "tried": 1469,
+          "rule": 747,
+          "duplicate": 0,
+          "quality": 466
+        },
+        "siblings": {
+          "tried": 282,
+          "rule": 122,
+          "duplicate": 22,
+          "quality": 71
+        }
+      },
+      "nodes": 12954,
+      "positions": [
+        null
+      ],
+      "test_positions": [],
+      "worst_quality": 0.25,
+      "token_hours": 946.3
+    },
+    "B3": {
+      "designs": {
+        "base": 1,
+        "train": 4096,
+        "val": 256,
+        "test": 256,
+        "ood_combo": 128,
+        "ood_extent": 128,
+        "siblings": 320
+      },
+      "runs": {
+        "base": 11,
+        "train": 36864,
+        "val": 2304,
+        "test": 2816,
+        "ood_combo": 1152,
+        "ood_extent": 1152,
+        "siblings": 2880
+      },
+      "runs_total": 47179,
+      "draws": {
+        "train": {
+          "tried": 4360,
+          "rule": 264,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "val": {
+          "tried": 274,
+          "rule": 18,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "test": {
+          "tried": 273,
+          "rule": 17,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "ood_combo": {
+          "tried": 280,
+          "rule": 152,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "ood_extent": {
+          "tried": 131,
+          "rule": 3,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "siblings": {
+          "tried": 88,
+          "rule": 8,
+          "duplicate": 5,
+          "quality": 0
+        }
+      },
+      "nodes": 3921,
+      "positions": [
+        10.0,
+        20.0,
+        30.0,
+        40.0,
+        50.0,
+        60.0,
+        70.0,
+        80.0,
+        90.0
+      ],
+      "test_positions": [
+        35.0,
+        65.0
+      ],
+      "worst_quality": 1.0,
+      "token_hours": 1415.4
+    },
+    "B4": {
+      "designs": {
+        "base": 1,
+        "train": 4096,
+        "val": 256,
+        "test": 256,
+        "ood_combo": 128,
+        "ood_extent": 128,
+        "siblings": 320
+      },
+      "runs": {
+        "base": 9,
+        "train": 26236,
+        "val": 1642,
+        "test": 2090,
+        "ood_combo": 721,
+        "ood_extent": 804,
+        "siblings": 2045
+      },
+      "runs_total": 33547,
+      "draws": {
+        "train": {
+          "tried": 4416,
+          "rule": 320,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "val": {
+          "tried": 273,
+          "rule": 17,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "test": {
+          "tried": 276,
+          "rule": 20,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "ood_combo": {
+          "tried": 217,
+          "rule": 89,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "ood_extent": {
+          "tried": 145,
+          "rule": 17,
+          "duplicate": 0,
+          "quality": 0
+        },
+        "siblings": {
+          "tried": 67,
+          "rule": 3,
+          "duplicate": 0,
+          "quality": 0
+        }
+      },
+      "nodes": 16441,
+      "positions": [
+        40.0,
+        60.0,
+        80.0,
+        100.0,
+        120.0,
+        140.0,
+        160.0
+      ],
+      "test_positions": [
+        50.0,
+        150.0
+      ],
+      "worst_quality": 0.5,
+      "token_hours": 3326.7
+    }
+  },
+  "runs": 90775,
+  "designs": 20419,
+  "token_hours": 5688,
+  "license_days_at_gate_a_speed": 3.65,
+  "note": "license days = token-hours / 65 tokens at the Gate A laptop solve times; Delta may differ"
+}

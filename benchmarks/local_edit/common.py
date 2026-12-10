@@ -5,7 +5,7 @@ moved (morphing), never a new mesh, so node IDs match across the family as in
 the hood decks, and a design's change nodes are exactly the nodes its edit
 moved: ``change_node_ids``, ``change_base_xyz`` and ``change_displacement`` in
 <design>_mesh.npz, the same base-position + displacement rows that
-local_edits_data.py builds for the hood (mesh_design_change.STATIC_CHANNELS).
+local_edits_data.py builds for the hood (deviator.STATIC_CHANNELS).
 
 Units: mm, N, MPa, tonne, s (thermal: mJ, so W/(m K) = mJ/(s mm K)).
 """
@@ -104,26 +104,45 @@ def hex_quality(xyz, hexes):
     return worst
 
 
+def boundary_nodes(elements):
+    """Sorted indices of the nodes on the mesh boundary (edges in 2D, faces in 3D)."""
+    return np.unique(np.concatenate([np.asarray(face[2]) for face in boundary_faces(elements)]))
+
+
 def save_design(out_dir, name, *, benchmark, family, base, edit, params, xyz, base_xyz, elements, etype,
-                proxy=None, node_groups=None):
-    """Write <name>_mesh.npz (mesh + change nodes) and <name>.json (edit record); return the record."""
+                proxy=None, node_groups=None, boundary=None, extra=None):
+    """Write <name>_mesh.npz (mesh + change nodes) and <name>.json (edit record); return the record.
+
+    With ``boundary`` (node indices on the family mesh boundary) the change nodes
+    (``change_*``, the model's edit tokens) are only the moved boundary nodes, the
+    nodes that carry the new geometry; every moved node is kept as ``morph_*``.
+    Without it both sets are every moved node (the pilot format).
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ids = np.arange(1, len(xyz) + 1)
     move = xyz - base_xyz
     moved = np.linalg.norm(move, axis=1) > CHANGE_TOL_MM
+    tokens = moved.copy()
+    if boundary is not None:
+        on_boundary = np.zeros(len(xyz), dtype=bool)
+        on_boundary[np.asarray(boundary, dtype=int)] = True
+        tokens &= on_boundary
     groups = {f"group_{k}": np.asarray(v, dtype=int) + 1 for k, v in (node_groups or {}).items()}
     np.savez_compressed(out_dir / f"{name}_mesh.npz", node_ids=ids, xyz=xyz, elements=elements + 1,
-                        element_type=etype, change_node_ids=ids[moved], change_base_xyz=base_xyz[moved],
-                        change_displacement=move[moved], **groups)
+                        element_type=etype, change_node_ids=ids[tokens], change_base_xyz=base_xyz[tokens],
+                        change_displacement=move[tokens], morph_node_ids=ids[moved],
+                        morph_base_xyz=base_xyz[moved], morph_displacement=move[moved], **groups)
     record = {
         "benchmark": benchmark, "family": family, "design": name, "base_design": base, "edit": edit,
         "params": params, "nodes": int(len(xyz)), "elements": int(len(elements)), "element_type": etype,
-        "change_nodes": int(moved.sum()),
-        "change_nodes_over_0.1mm": int((np.linalg.norm(move, axis=1) > 0.1).sum()),  # the hood's threshold
+        "change_nodes": int(tokens.sum()),
+        "morph_nodes": int(moved.sum()),
+        "change_nodes_over_0.1mm": int((np.linalg.norm(move[tokens], axis=1) > 0.1).sum()),  # the hood's threshold
         "max_node_move_mm": float(np.linalg.norm(move, axis=1).max()),
         "proxy": proxy or {},
         "units": "mm, N, MPa, tonne, s",
+        **(extra or {}),
     }
     (out_dir / f"{name}.json").write_text(json.dumps(record, indent=2))
     return record

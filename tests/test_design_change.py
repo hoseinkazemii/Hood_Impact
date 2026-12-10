@@ -1,4 +1,4 @@
-"""The DesignChangeHistoryNet decoder path, its change table and saved-run compatibility."""
+"""The Deviator decoder path, its change table and saved-run compatibility."""
 
 import inspect
 import tempfile
@@ -8,13 +8,13 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from mesh_design_change import (
-    LEGACY_STATIC_CHANNELS, STATIC_CHANNELS, DesignChangeHistoryNet, DesignChangeTable, saved_design_change_kwargs,
+from deviator import (
+    LEGACY_STATIC_CHANNELS, STATIC_CHANNELS, Deviator, DesignChangeTable, saved_deviator_kwargs,
 )
 from mesh_impact_history import MeshImpactHistoryNet
 
 
-class DesignChangeHistoryNetTests(unittest.TestCase):
+class DeviatorTests(unittest.TestCase):
     KWARGS = dict(width=16, num_heads=2, num_latents=4, latent_layers=1, temporal_layers=2, dropout=0.0,
                   neighborhood_layers=0)
 
@@ -30,11 +30,11 @@ class DesignChangeHistoryNetTests(unittest.TestCase):
             self.table.register(mesh, design)
         self.impact = torch.tensor([[0.2, -0.3], [0.2, -0.3], [-0.5, 0.4]])
 
-    def model(self, cls=DesignChangeHistoryNet, **kwargs):
+    def model(self, cls=Deviator, **kwargs):
         torch.manual_seed(11)
         model = cls(**self.KWARGS, **kwargs).eval()
         model.set_coordinate_scalers([0, 0, 0], [1, 1, 1], [0, 0], [100, 100])
-        if cls is DesignChangeHistoryNet:
+        if cls is Deviator:
             model.design_changes = self.table
             if model.design_change_features == "edit":
                 model.set_change_displacement_scale(5.0)
@@ -54,7 +54,7 @@ class DesignChangeHistoryNetTests(unittest.TestCase):
             missing = changed.load_state_dict(backbone.state_dict(), strict=False).missing_keys
             self.assertTrue(missing and all(key.startswith("change_") for key in missing))
             torch.manual_seed(11)
-            fresh = dict(DesignChangeHistoryNet(**self.KWARGS, design_change_features=features).named_parameters())
+            fresh = dict(Deviator(**self.KWARGS, design_change_features=features).named_parameters())
             for name, value in backbone.named_parameters():
                 torch.testing.assert_close(fresh[name], value, rtol=0, atol=0)
             torch.testing.assert_close(self.predict(changed), self.predict(backbone), rtol=0, atol=0)
@@ -94,7 +94,7 @@ class DesignChangeHistoryNetTests(unittest.TestCase):
 
     def test_unknown_hood_and_missing_table_are_errors(self):
         model = self.model()
-        with self.assertRaisesRegex(KeyError, "not in the design-change table"):
+        with self.assertRaisesRegex(KeyError, "not registered"):
             self.predict(model, meshes=[torch.randn(12, 3)], impact=self.impact[:1])
         model.design_changes = None
         with self.assertRaisesRegex(RuntimeError, "no design_changes table"):
@@ -111,7 +111,7 @@ class DesignChangeHistoryNetTests(unittest.TestCase):
     def test_invalid_change_features_are_rejected(self):
         for features in ("xy", "impact_relative"):
             with self.assertRaisesRegex(ValueError, "design_change_features"):
-                DesignChangeHistoryNet(**self.KWARGS, design_change_features=features)
+                Deviator(**self.KWARGS, design_change_features=features)
 
     def test_table_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -156,10 +156,12 @@ class SavedRunTests(unittest.TestCase):
     }
 
     def test_local_edit_runs_rebuild(self):
-        kwargs = saved_design_change_kwargs(self.LOCAL_EDIT_RUN, format_version=1)
+        kwargs = saved_deviator_kwargs(self.LOCAL_EDIT_RUN, format_version=1)
         backbone = set(inspect.signature(MeshImpactHistoryNet.__init__).parameters) - {"self"}
+        # Options added after version 1 (2026-12-10) take their defaults: Deviator's own node encoder.
+        backbone -= {"node_encoder", "node_encoder_options"}
         self.assertEqual(set(kwargs) - {"design_change_features"}, backbone)
-        model = DesignChangeHistoryNet(**{**kwargs, "width": 16, "num_latents": 4})
+        model = Deviator(**{**kwargs, "width": 16, "num_latents": 4})
         self.assertEqual(model.local_latents, 2)  # None: half the tokens local, as before 2026-11-22
         self.assertEqual(model.design_change_features, "xyz")
 
@@ -170,11 +172,11 @@ class SavedRunTests(unittest.TestCase):
                            ("pool_impactor_nodes", True), ("design_change_layers", 1),
                            ("design_change_displacement_gate", True), ("reference_response", True)):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, "removed|reference_response"):
-                saved_design_change_kwargs({**self.LOCAL_EDIT_RUN, key: value}, format_version=1)
+                saved_deviator_kwargs({**self.LOCAL_EDIT_RUN, key: value}, format_version=1)
         without_features = dict(self.LOCAL_EDIT_RUN)
         del without_features["design_change_features"]  # before 2026-10-26: impact-relative tokens
         with self.assertRaisesRegex(ValueError, "impact-relative"):
-            saved_design_change_kwargs(without_features, format_version=1)
+            saved_deviator_kwargs(without_features, format_version=1)
 
 
 if __name__ == "__main__":

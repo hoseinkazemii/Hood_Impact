@@ -1,4 +1,5 @@
-"""Sparse kNN point attention before mesh-to-latent pooling, and the persistent kNN graph cache."""
+"""Neighborhood attention, Deviator's node encoder (each node attends to its k nearest
+neighbours), and the persistent kNN graph cache."""
 
 import hashlib
 import math
@@ -35,20 +36,44 @@ def geometric_neighbors(coordinates, count):
     return torch.as_tensor(order[indices], device=coordinates.device, dtype=torch.long)
 
 
+def device_neighbors(coordinates, count, chunk_size=4096):
+    """Exact Euclidean kNN computed on the coordinates' own device (the GPU in training).
+
+    The same graph as geometric_neighbors (every node's nearest ``count`` nodes,
+    itself first) except the order among nodes at exactly equal distance. For
+    datasets with thousands of geometries (the local-edit benchmarks: up to 10k
+    designs of 13-16k nodes), where one stored graph per geometry would take
+    ~100 GB; on a GPU a 16k-node graph takes milliseconds.
+    """
+    points = coordinates.detach().to(torch.float32)
+    k = min(count, len(points))
+    chunks = [torch.cdist(points[start:start + chunk_size], points).topk(k, dim=1, largest=False).indices
+              for start in range(0, len(points), chunk_size)]
+    return torch.cat(chunks)
+
+
 class NeighborGraphCache:
     """Reuse exact geometric kNN graphs in memory and, optionally, on disk.
 
     Raw physical XYZ and its input row order identify persistent graphs.
     Registering a geometry associates that graph with the current scaler/device
     representation without including the scaler in the persistent key.
+
+    ``device_knn=True``: graphs are computed on the coordinates' device
+    (device_neighbors) and kept only in memory (no directory), for datasets with
+    too many geometries to store their graphs.
     """
 
     ALGORITHM = "physical_xyz_ckdtree_lexsort_v1"
+    DEVICE_ALGORITHM = "physical_xyz_torch_cdist_topk_v1"
 
-    def __init__(self, capacity=16, directory=None):
+    def __init__(self, capacity=16, directory=None, device_knn=False):
         if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 1:
             raise ValueError("capacity must be a positive integer")
+        if device_knn and directory is not None:
+            raise ValueError("device_knn graphs are not stored; give no directory")
         self.capacity = capacity
+        self.device_knn = bool(device_knn)
         self.directory = Path(directory).expanduser() if directory is not None else None
         self.entries = {}
         self.references = {}
@@ -131,6 +156,9 @@ class NeighborGraphCache:
                 temporary_path.unlink(missing_ok=True)
 
     def _graph(self, points, count, device):
+        if self.device_knn:
+            self.builds += 1
+            return device_neighbors(torch.as_tensor(points, device=device), count)
         path = self.path_for(points, count)
         if path is not None and path.is_file():
             try:
@@ -196,7 +224,7 @@ def prepare_model_neighbor_graphs(model, preprocessor, mesh_geometries, director
 
 
 class NeighborhoodAttentionBlock(nn.Module):
-    """Multihead kNN attention with learned relative-position scores/messages.
+    """Multihead attention over each node's k nearest neighbours, with learned relative-position scores/messages.
 
     Chunking and activation recomputation bound edge activation memory during
     training. Every node receives an update, including nodes far from impact.
