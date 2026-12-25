@@ -1,0 +1,15 @@
+# Install the CUDA-appropriate PyTorch build separately on GPU systems.
+torch>=2.8
+numpy>=1.26
+pandas>=2.0
+scikit-learn>=1.3
+scipy>=1.11
+joblib>=1.3
+pyvista>=0.44
+wandb>=0.22,<0.23
+# W&B 0.22's generated-proto dispatch supports protobuf 6, not 7.
+protobuf>=6.31.1,<7
+pytest>=8
+
+# Optional: gmsh>=4.11 for evaluate_change_detection.py (the hood's remesh condition) and for
+# rebuilding B1's base mesh (data_generation/benchmarks/b1_plate.py).

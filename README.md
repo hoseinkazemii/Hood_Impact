@@ -1,141 +1,174 @@
-# Hood Impact: Deviator
+# Deviator
 
-Deviator is a surrogate for pedestrian head impact on a car hood (and the B1/B3/B4
-local-edit benchmarks). Given the hood geometry (the inner panel as an unordered set
-of mesh nodes) and the impact location, it predicts the headform acceleration history.
-It is trained to learn how **local design edits** change the response: every hood in
-the dataset is design 6 with a local edit (notches, deepenings, creases). Its change
-path detects the edited nodes and gives them to the network directly; the literature
-baselines it is compared with (Transolver, GeoTransolver, MeshGraphNet) have no such path.
+Deviator is a neural surrogate that learns how a **local geometry edit** changes a simulated
+response. It reads a design as an unordered set of mesh nodes and a load location, and predicts
+the response curve. Its change path compares the design with a reference design and finds the
+changed nodes from geometry alone (no node IDs). It then reads those nodes after every decoder
+block. The literature baselines it is compared with (Transolver, GeoTransolver, MeshGraphNet) use
+the same network with their own node encoder and no change path.
 
-## Layout
+Problems:
 
-| Path | What |
-|---|---|
-| `mesh_impact_history.py` | The shared network `MeshImpactHistoryNet`, the same for every model: a node encoder, FiLM impact-conditioned pooling into 256 latent tokens (the only place the impact location enters), latent self-attention, and a decoder of Fourier time queries with temporal self-attention. |
-| `deviator.py` | `Deviator` (this work): the shared network with its own node encoder (neighborhood attention over each node's nearest neighbours) and its change path. Step 1, `DesignChangeDetector`: finds a design's change nodes against the reference design from geometry alone. Step 2: a cross-attention readout of those nodes after every decoder block. Also the change-node table. `change_path=False` is the ablation without the change path. |
-| `baseline_models.py` | The literature baselines (`--model transolver\|geotransolver\|meshgraphnet`): Transolver, GeoTransolver and MeshGraphNet as the shared network's node encoder, ported from NVIDIA PhysicsNeMo 2.3.0 with its module names (parity-tested against it in `tests/test_baseline_models.py`). No change path. |
-| `sweep.py`, `sweep_delta.sbatch` | Equal-budget hyperparameter sweep of Deviator and the baselines: seeded random search, one cut of successive halving, selection on validation loss only, final seeds and the Deviator ablation, summary table. |
-| `mesh_neighborhood.py` | Neighborhood attention block (Deviator's node encoder) and the persistent kNN graph cache (or exact kNN on the GPU per mesh, `device_knn`, for datasets with thousands of geometries). |
-| `local_edits_data.py` | The local-edit dataset: manifest, meshes (design-6 inner panel + each edit's dz) and the panel's elements, sample numbering, design-6 reference curves. |
-| `local_edit_metrics.py` | Edit-effect metrics against design 6 (`local_edit_metrics.json`), baselines, plots, time-window RMSE. |
-| `train_mesh_impact_history.py` | Training, evaluation, resume, and `HistoryPredictor` for inference from a saved run. |
-| `preflight_local_edits.py` | Checks a training job (files, change tables, meshes vs. decks, split, CUDA probe) before the long data load. |
-| `utils/utils.py` | Config, preprocessing/scalers, dataset and batching, `Trainer`, `Evaluator`. |
-| `run_mesh_change_local_edits_delta.sbatch` | The training launcher on NCSA Delta (A40). `setup_mesh_impact_history_env_delta.sh` builds its venv. |
-| `evaluate_local_edits_hic.py`, `analyze_local_edits_run.py`, `compare_local_edit_runs.py` | Post-training analysis of a run: HIC15, edit-effect diagnostics and figures, run-vs-run comparison. |
-| `detect_change_nodes.py` (+ `evaluate_change_node_detection_campaign.py`, `verify_*`, `plot_change_node_detection*`) | The algorithm behind the model's step 1: finds the changed nodes of an edited design without node IDs (remeshed designs) and turns them into change tokens. The other scripts check it on the hood and on every B1/B3/B4 campaign design. |
-| `abaqus_scripts/` | Local-edit dataset generation: DOE (`local_edit_doe.py`), decks (`make_local_edit_decks.py`), batch solve/extract/postprocess on Delta (`delta/hood_local_edits.sbatch`), QA. See `abaqus_scripts/delta/README_local_edits.md`. |
-| `benchmarks/local_edit/` | Local-edit benchmark dataset B1 plate, B3 heat sink, B4 beam (B2 elbow dropped after Gate A): `campaign.py` (plan, designs), `run_campaign.py` (solver), `campaign_report.py` (QA); Delta: `abaqus_scripts/delta/README_local_edit_benchmarks.md`. |
-| `benchmark_data.py`, `benchmark_metrics.py`, `train_benchmark_history.py` | Deviator and the baselines on the B1/B3/B4 benchmark data: one training bundle per benchmark (`python benchmark_data.py bundle --root <campaign data>`), the loader (2D mesh with z = 0, load point, edit tokens, main curve on 101 points vs progress 0-1, plan splits), curve / edit-effect / sibling-sweep scores with copy-base and nearest-design baselines, and the training entry point. |
-| `hic15.py` | HIC15 of acceleration histories. |
-| `tests/` | `python -m pytest tests` (the toy local-edit campaign is in `tests/toy_local_edits.py`). |
+- **Hood**: pedestrian head impact on a car hood (Abaqus/Explicit). 72 local edits of one hood
+  (notches, deepenings, creases on the inner panel's beams). Input: the inner panel's nodes and
+  the impact point. Output: the headform acceleration history (63 points over 25 ms).
+- **B1 / B3 / B4**: a plate with bolt holes in tension, a heat sink with a heat source, and a
+  beam under a pad load (Abaqus/Standard). 20,419 designs, 90,775 runs. Output: the main curve
+  on 101 points.
+
+## Installation
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu128   # a CUDA build of PyTorch >= 2.8
+pip install -r requirements.txt
+```
+
+On NCSA Delta, `bash -l scripts/setup_env_delta.sh` builds the environment once; on DeltaAI
+(GH200, aarch64), `bash -l scripts/setup_env_deltaai.sh`. The launchers pick the right one.
+
+## Repository layout
+
+```
+deviator/
+  models/
+    network.py            SharedNetwork: node encoder -> FiLM load-conditioned pooling into latent
+                          tokens (the only place the load enters) -> latent self-attention ->
+                          decoder of Fourier time queries with temporal self-attention
+    deviator.py           Deviator: neighborhood-attention node encoder + the change path
+                          (change tokens: anchor on the reference, offset to the design)
+    change_detection.py   DesignChangeDetector: changed nodes of a design against the reference
+    neighborhood.py       neighborhood attention and the kNN graph cache
+    transolver.py, geotransolver.py, meshgraphnet.py, layers.py
+                          baselines ported from NVIDIA PhysicsNeMo 2.3.0
+    baselines.py          baseline options and the node-encoder wrapper
+  data/
+    dataset.py            scalers, the curve dataset and batching (shared by all problems)
+    hood.py               the hood local-edit dataset
+    benchmarks.py         the B1/B3/B4 training bundles
+    abaqus.py             Abaqus deck parser (numpy only)
+  metrics/
+    scores.py             the score formulas and names, shared by the hood and the benchmarks
+    hic.py                HIC15
+    hood.py               the hood's scores against design 6, with baselines
+    benchmarks.py         the benchmarks' scores against the base design, with baselines and sibling sweeps
+  training.py             Trainer, Evaluator, checkpoints
+  inference.py            Predictor: load a run, predict a new design
+  utils.py                JSON, logging, W&B
+train_hood.py             train / evaluate on the hood (also --preflight)
+train_benchmark.py        train / evaluate on one benchmark
+sweep.py                  equal-budget hyperparameter sweep of every model
+evaluate_hic.py           HIC15 results of a hood run
+evaluate_change_detection.py   accuracy of the change-node detector (hood, B1, B3, B4)
+scripts/                  Delta/DeltaAI launchers (train_hood, sweep, time_steps), environment setup
+data_generation/          how both datasets were generated (see data_generation/README.md)
+tests/                    python -m pytest tests
+```
 
 ## Data
 
-`Data/HoodImpact_LocalEdits/` (not in git): `manifest_local_edits.csv`,
-`output_history_acc/` (SAE1000 curves), `design_changes/<design>_changed_nodes.csv`,
-`inp_files/` (one design-6 deck is enough for training), `local_edit_designs.csv`,
-`local_edit_doe.csv`. Each of the 72 edits has 20 simulated impacts. The loader
-excludes the two rows labeled `far` for each edit. The 16 near locations and
-two mirror twins give 1,296 runs across the three splits. Design 6 supplies
-reference curves at all 142 locations.
+**Hood** (`Data/HoodImpact_LocalEdits/`): `manifest_local_edits.csv`, `output_history_acc/`
+(SAE-1000 filtered acceleration curves), `design_changes/<design>_changed_nodes.csv` (each edit as
+dz of design 6's nodes; used only to build the meshes) and one design-6 deck in `inp_files/`.
 
-A run of design Nn at location L has sample number `142 * n + L`; `--test-designs 54`
-means N54. Design 6 is never an input: its curves are the reference the edit effects
-are measured from. By default it is not trained on either; `--train-on-base-design true`
-adds its 142 runs as ordinary training samples (design ID 0, no change nodes). It is
-never held out, and the edit metrics and baselines still score edited designs only.
+- Each edited design is simulated at its 16 nearest impact locations and 2 mirror twins,
+  1,296 runs in total.
+- Design 6, the unedited base, is simulated at all 142 locations. Its curves are the reference
+  the edit effects are measured from. They are never a network input, and design 6 is not
+  trained on by default (`--train-on-base-design true` adds it).
+- Designs are held out whole: test N54, validation N55, training the other 70 (1,260 runs).
+- A run of design Nn at location L has sample number `142 n + L`.
 
-Change tokens never use node IDs, on the hood or on B1/B3/B4 (since 2026-12-06).
-They are Deviator's own first step, `DesignChangeDetector` in `deviator.py`
-(since 2026-12-07; the baselines detect nothing):
+**Benchmarks**: one bundle per benchmark, `<root>/training/<B>_bundle.npz`, built by
+`data_generation/benchmarks/bundle.py`. The splits come from the campaign plan:
+- train, validation and test;
+- `ood_combo` (3 features), `ood_extent` (sizes past the training ranges) and `siblings`
+  (size sweeps), which are evaluation sets only.
 
-- It holds the base design (the hood: design 6's inner panel; a benchmark: its base mesh)
-  and compares each design's inner panel (2D benchmarks: its boundary) with the base's,
-  using `detect_change_nodes`.
-- Every changed node of either design becomes a token: an anchor on the base and the
-  offset from there to the design.
-- Training registers every design this way. The detector is saved with the run as
-  `design_change_detector.npz`, with its settings fixed.
-- `HistoryPredictor.predict(mesh, impact, cells=...)` detects a design the run has never
-  seen, including a remeshed one, the first time it is used.
-- Benchmark bundles (version 3) cache the tokens with the detector's signature. The trainer
-  uses the cache only when its signature matches its own detector; otherwise it detects
-  the tokens again.
-- The `design_changes` tables only build each design's mesh.
-
-Runs trained before 2026-12-06 used the generator's node-ID lists. Runs trained before
-2026-12-07 have no saved detector, so they read only their training designs.
-
-## Train
-
-On Delta, from the repository root:
+## Training
 
 ```bash
-bash -l setup_mesh_impact_history_env_delta.sh       # once
-sbatch run_mesh_change_local_edits_delta.sbatch      # test N54, validation N55
-sbatch --export=ALL,HOOD_LOCAL_EDITS_CHANGE_FEATURES=xyz run_mesh_change_local_edits_delta.sbatch
-sbatch --export=ALL,HOOD_MESH_RESUME_FROM=runs/mesh_impact_history/<run> run_mesh_change_local_edits_delta.sbatch
-# Options of 2026-11-28, off by default. Tested 2026-11-28 with seeds 42-44 (9 runs): no gain
-# over run 24537698 on held-out or in-sample edit effects, so the default stays run 24537698:
-sbatch --export=ALL,HOOD_LOCAL_EDITS_TRAIN_ON_BASE=true run_mesh_change_local_edits_delta.sbatch
-sbatch --export=ALL,HOOD_LOCAL_EDITS_CHANGE_LOCALITY=true run_mesh_change_local_edits_delta.sbatch
-sbatch --export=ALL,HOOD_LOCAL_EDITS_TRAIN_ON_BASE=true,HOOD_LOCAL_EDITS_CHANGE_LOCALITY=true,HOOD_LOCAL_EDITS_SEED=43 run_mesh_change_local_edits_delta.sbatch
+python train_hood.py --preflight --device cuda          # check data, split and one GPU step
+python train_hood.py --device cuda                      # Deviator, test N54, validation N55
+python train_hood.py --device cuda --change-path false  # ablation: Deviator without its change path
+python train_hood.py --device cuda --model transolver --model-options '{"n_layers": 4}'
+python train_hood.py --resume-from runs/hood/<run> --output-dir runs/hood/<run>_resumed
+
+python train_benchmark.py --bundle <root>/training/B4_bundle.npz --device cuda
+python train_benchmark.py --resume-from runs/benchmarks/<run> --output-dir runs/benchmarks/<run>_resumed
 ```
 
-`HOOD_LOCAL_EDITS_CHANGE_LOCALITY=true` (`--change-locality true`): each change-readout
-head lowers its attention to a moved node by `w * r^2`, `r` = the node's distance from
-the impact point in normalized mesh units, `w` learned per head; an edit far from the
-impact then adds nothing. It needs a load location input, so problems with one fixed
-load (the B1-B4 benchmarks) keep it off, which is the plain readout. Training on the
-base design carries over to B1-B4 unchanged: each family's `base` design is stored
-with zero change nodes (see `tests/test_base_design_and_locality.py`).
+The benchmarks train on the hood's budget: an epoch is 1,260 training runs (the hood's
+training runs per epoch) read from a seeded stream of shuffles, so every problem gets the same
+optimizer steps and cosine schedule and still sees every training run (B1 about 15 times, B3
+3.4, B4 4.8 in 100 epochs). The per-epoch validation loss uses 512 fixed validation runs (the
+same for every seed); the final scores use every run. `--train-runs-per-epoch 0 --val-runs 0`
+trains full passes instead.
 
-Locally (the trainer's defaults are the launcher's model):
+On Delta: `sbatch scripts/train_hood.sbatch` (variables in the script's header). The default
+model is Deviator with width 128, 256 latent tokens, 2 neighborhood-attention layers
+(k = 256), Fourier time features (6 frequencies, 20-640 Hz), 100 epochs, batch 8, AdamW
+(lr 3e-4, weight decay 1e-5) with a cosine schedule, and plain MSE on the standardized
+response. The best checkpoint is chosen by validation loss.
+
+Every model gets the load location the same way, through the shared pooling FiLM only.
+A baseline's options go in `--model-options` (JSON, PhysicsNeMo's names); Deviator's own
+options are refused for a baseline.
+
+A run directory (`runs/hood/<timestamp>` by default) holds `config.json`, `splits.json`,
+`scalers.joblib`, `prediction_times.npy`, `best_model.pt`, `last_model.pt`,
+`training_history.json`, the change-node table and detector (Deviator), and per checkpoint
+(the best one in the run directory, the last one in `last_checkpoint/`): `metrics.json`, every
+run's true and predicted curve (`{train,validation,test}_acceleration_histories.csv`), and the
+edit-effect scores (`local_edit_metrics.json`, `local_edit_runs.csv`). The benchmark trainer
+writes `benchmark_metrics.json` and `predictions.npz` instead.
+
+Prediction for a new design (detected against the reference on first use):
+
+```python
+from deviator.inference import Predictor
+predictor = Predictor.from_run("runs/hood/<run>", device="cuda")
+curve = predictor.predict(mesh_xyz, load_xy, cells=cells)   # mesh in mm, (N, 3); cells as node rows
+```
+
+## Hyperparameter sweep
+
+Each model is tuned with the same budget: seeded random search, one round of successive
+halving on validation loss, then the selected configuration on 3 seeds, plus the Deviator
+ablation. The test split is read only by `report`.
 
 ```bash
-python preflight_local_edits.py --device cuda
-python train_mesh_impact_history.py --device cuda --test-designs 54 --val-designs 55
+SWEEP=/projects/bbqg/$USER/sweeps/hood_v1                # on /projects: homes are near quota
+python sweep.py plan --sweep $SWEEP --trainer hood --trials 12 --keep 3 \
+    --epochs 100 --screen-epochs 30 --seeds 42 43 44 -- --device cuda
+sbatch --array=0-47 --export=ALL,SWEEP_DIR=$SWEEP,SWEEP_STAGE=screen scripts/sweep.sbatch
+python sweep.py promote  --sweep $SWEEP     # submit the printed line (full stage)
+python sweep.py finalize --sweep $SWEEP     # submit the printed line (seeds + ablation)
+python sweep.py report   --sweep $SWEEP     # results.csv, summary.csv, summary.md
 ```
 
-### Baselines and the sweep
+Run `plan`, `promote`, `finalize` and `status` on the cluster that trains: on DeltaAI the
+printed sbatch lines carry `--account=bbqg-dtai-gh --partition=ghx4`. A trial stopped by the
+time limit continues from its last checkpoint when its line is resubmitted (`status` prints it).
+`scripts/time_steps.sbatch` times every planned model on the cluster's GPU and prints the
+sweep's GPU-hours and a `--time` per stage.
 
-`--model deviator` (the default) trains Deviator. `--model transolver|geotransolver|meshgraphnet`
-trains a literature baseline: the shared network with the baseline's node encoder in place of
-Deviator's, and no change path (no change-node detection, no change readout, no change
-information). Its options go in `--model-options '{"n_layers": 4}'` (JSON, PhysicsNeMo's names;
-omitted keys take PhysicsNeMo's defaults, and config.json stores them all); Deviator's own
-options (`--neighborhood-*`, `--design-change-features`, `--change-locality`, `--change-path`)
-are refused for a baseline. Every model receives the impact location the same way, through the
-shared FiLM pooling only; `--change-locality` would give Deviator a second path, so the
-comparison keeps it off. `--change-path false` trains the ablation, Deviator without its change
-path. The benchmark trainer takes the same options. The sweep (protocol in `sweep.py`'s docstring):
+## Evaluation
 
 ```bash
-python sweep.py plan --sweep runs/sweeps/hood_v1 --trainer hood --trials 12 --keep 3 \
-    --epochs 100 --screen-epochs 30 --seeds 42 43 44 -- --device cuda --time-subsample-stride 16
-sbatch --array=0-47 --export=ALL,SWEEP_DIR=runs/sweeps/hood_v1,SWEEP_STAGE=screen sweep_delta.sbatch
-python sweep.py promote --sweep runs/sweeps/hood_v1     # then submit the printed line (full)
-python sweep.py finalize --sweep runs/sweeps/hood_v1    # then submit the printed line (seeds + ablation)
-python sweep.py report --sweep runs/sweeps/hood_v1      # results.csv, summary.csv, summary.md
+python evaluate_hic.py runs/hood/<run>                  # HIC15: model vs simulation and baselines
+python evaluate_change_detection.py --workers 16        # change-node detector on hood, B1, B3, B4
 ```
 
-A run directory holds `config.json`, `splits.json`, `scalers.joblib`,
-`prediction_times.npy`, `design_change_nodes.npz` and `design_change_detector.npz`
-(Deviator), `mesh_graph_edges.npz` (MeshGraphNet), the best and last checkpoints,
-train/validation/test histories, `metrics.json`, `local_edit_metrics.json` (+ plots,
-`local_edit_runs.csv`), `time_windows.json`, and the same for the last epoch in
-`last_checkpoint/`.
+The hood and the benchmarks are scored with the same formulas, names and layout
+(`deviator/metrics/scores.py`): per split `curve` (RMSE, MAE, R2, relative L2), `headline`
+(HIC15 for the hood, the curve's last value for the benchmarks), `effect` (effect R2 =
+1 - Σ(p - d)² / Σd² of the predicted against the true effect, both against the base design's
+true curve; the headline's change from the base: R2, MAE in percentage points, slope), and
+`baselines` scored the same way: copy the base (effect 0), the sibling copy and location mean
+(hood), the nearest training design (benchmarks), each beside the model on its runs.
 
-## Analyze
+## Tests
 
 ```bash
-python evaluate_local_edits_hic.py runs/mesh_impact_history/<run>
-python analyze_local_edits_run.py runs/mesh_impact_history/<run>
-python compare_local_edit_runs.py <run_a> <run_b>
+python -m pytest tests
 ```
-
-Earlier models (Temporal DeepONet, PointNet++, the 1704-run Euro-NCAP set, design
-difference oracles, ...) and their scripts were removed on 2026-11-27; they are in git
-history at commit `65a938f`.

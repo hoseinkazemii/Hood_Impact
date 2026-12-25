@@ -1,10 +1,10 @@
 """Equal-budget hyperparameter sweep of Deviator and the literature baselines on the hood or one benchmark.
 
 Arms: Deviator (this work) and the baselines Transolver, GeoTransolver and MeshGraphNet
-(baseline_models.py). Each arm is trained as it is defined: Deviator with its change path, the
+(deviator/models). Each arm is trained as it is defined: Deviator with its change path, the
 baselines as published (the shared network with their node encoder, no change path, no change
 information). The impact (load) location reaches every arm the same way, through the shared
-FiLM pooling only; ``plan`` refuses Deviator's change locality, which would read it a second time.
+FiLM pooling only.
 
 Protocol (the same for every arm, set once in ``plan``):
 
@@ -23,18 +23,22 @@ split is read only by ``report``, after selection. Every trial trains with the s
 epoch budget; ``--max-parameters`` caps the model size of every sampled configuration (resampled if
 over).
 
-    python sweep.py plan --sweep runs/sweeps/hood_v1 --trainer hood --trials 12 --keep 3 \\
+    python sweep.py plan --sweep /projects/bbqg/$USER/sweeps/hood_v1 --trainer hood --trials 12 --keep 3 \\
         --epochs 100 --screen-epochs 30 --seeds 42 43 44 -- --device cuda --time-subsample-stride 16
-    python sweep.py status --sweep runs/sweeps/hood_v1          # prints the sbatch line of each stage
-    sbatch --array=0-47 --export=ALL,SWEEP_DIR=runs/sweeps/hood_v1,SWEEP_STAGE=screen sweep_delta.sbatch
-    python sweep.py promote --sweep runs/sweeps/hood_v1         # screen -> full
-    python sweep.py finalize --sweep runs/sweeps/hood_v1        # full -> seeds (+ ablation)
-    python sweep.py report --sweep runs/sweeps/hood_v1
+    python sweep.py status --sweep DIR       # prints the sbatch line of each unfinished stage
+    sbatch --array=0-47 --export=ALL,SWEEP_DIR=DIR,SWEEP_STAGE=screen scripts/sweep.sbatch
+    python sweep.py promote --sweep DIR      # screen -> full
+    python sweep.py finalize --sweep DIR     # full -> seeds (+ ablation)
+    python sweep.py report --sweep DIR
+
+The printed sbatch lines carry DeltaAI's account and partition when the command runs on DeltaAI
+(aarch64). A resubmitted trial that stopped (time limit) continues from its last checkpoint.
 
 Locally (one process, in order): ``python sweep.py run --sweep DIR --stage screen --all``.
 Arguments after ``--`` go to every arm's trainer unchanged (data paths, --bundle, --device,
---wandb-project), so they cannot hold one model's own options. W&B: every trial is a run in group
-<sweep name>, job type = stage, tags arm:<arm> and model:<model>.
+--wandb-project), so they cannot hold one model's own options. W&B: every sweep logs to one project
+(deviator); every trial is a run in group <sweep name>, job type = stage, tags arm:<arm> and
+model:<model>.
 """
 from __future__ import annotations
 
@@ -42,6 +46,7 @@ import argparse
 import json
 import math
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -52,7 +57,7 @@ from pathlib import Path
 import numpy as np
 
 REPOSITORY = Path(__file__).resolve().parent
-TRAINERS = {"hood": "train_mesh_impact_history.py", "benchmark": "train_benchmark_history.py"}
+TRAINERS = {"hood": "train_hood.py", "benchmark": "train_benchmark.py"}
 STAGES = ("screen", "full", "seeds")
 SPEC_FILE = "sweep.json"
 
@@ -152,18 +157,18 @@ def trainer_flags(arm, training, options):
 def parse_trainer(trainer, flags):
     """(model, constructor kwargs) from the trainer's own argument parser: catches bad options at plan time."""
     sys.path.insert(0, str(REPOSITORY))
-    import train_mesh_impact_history as hood
+    from deviator.models import model_kwargs
 
     if trainer == "hood":
-        module = hood
+        import train_hood as module
     else:
-        import train_benchmark_history as module
+        import train_benchmark as module
     args = module.parse_args(flags + ["--wandb-mode", "disabled"])
-    return args.model, hood.model_kwargs(args)
+    return args.model, model_kwargs(args)
 
 
 def count_parameters(model, kwargs):
-    from train_mesh_impact_history import build_model
+    from deviator.models import build_model
 
     network = build_model(model, kwargs)
     return {"total": sum(p.numel() for p in network.parameters()),
@@ -219,7 +224,7 @@ def command_plan(args, trainer_args):
         "screen_epochs": args.screen_epochs, "seeds": args.seeds, "max_parameters": args.max_parameters,
         "sampling_seed": args.sampling_seed,
         "selection": "lowest best validation loss (normalized MSE); the test split is read only by report",
-        "impact_conditioning": "identical for every arm: the shared FiLM pooling only (change_locality off)",
+        "impact_conditioning": "identical for every arm: the shared FiLM pooling only",
         "search_space": {"training": TRAINING_SPACE, "models": {arm: MODEL_SPACES[arm] for arm in arms}},
         "created": datetime.now().isoformat(timespec="seconds"), "commit": git_commit(),
     }
@@ -237,9 +242,6 @@ def command_plan(args, trainer_args):
             model, kwargs = parse_trainer(args.trainer, trainer_args + entry["flags"])
             if model != arm:
                 raise SystemExit(f"{arm}: the trainer arguments chose --model {model}")
-            if kwargs.get("change_locality"):
-                raise SystemExit("--change-locality true would give Deviator the impact location a second time "
-                                 "(the baselines read it only through the shared pooling); remove it")
             entry["parameters"] = count_parameters(model, kwargs)
             if args.max_parameters and entry["parameters"]["total"] > args.max_parameters:
                 continue
@@ -263,6 +265,20 @@ def command_run(args, trainer_args):
         run_trial(sweep, spec, trials[index], trainer_args)
 
 
+def resumable(directory):
+    """Whether a trial directory holds a run that can be continued: its config and a checkpoint."""
+    return (directory / "config.json").is_file() and any(
+        (directory / name).is_file() for name in ("last_model.pt", "best_model.pt"))
+
+
+def resume_source(output_dir):
+    """The newest earlier attempt of a trial that can be continued (each resumed attempt starts from
+    its source's checkpoints, so the newest is the furthest along), or None."""
+    attempts = sorted(output_dir.parent.glob(output_dir.name + "_attempt_*"), key=lambda path: path.name,
+                      reverse=True)
+    return next((path for path in attempts if resumable(path)), None)
+
+
 def run_trial(sweep, spec, trial, extra_args):
     output_dir = sweep / trial["output_dir"]
     done = result_of(sweep, trial)
@@ -271,19 +287,23 @@ def run_trial(sweep, spec, trial, extra_args):
         return done
     if output_dir.exists():
         # A failed or killed attempt: keep it beside the new one, never overwrite.
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         shutil.move(str(output_dir), str(output_dir.with_name(output_dir.name + f"_attempt_{stamp}")))
     output_dir.parent.mkdir(parents=True, exist_ok=True)
+    # A stopped attempt (time limit, node failure) is continued from its checkpoint, not restarted.
+    source = resume_source(output_dir)
+    resume = ["--resume-from", str(source.resolve())] if source is not None else []
     command = [sys.executable, "-u", str(REPOSITORY / spec["trainer_script"]), *spec["trainer_args"],
                *extra_args, *trial["flags"], "--epochs", str(trial["epochs"]), "--seed", str(trial["seed"]),
-               "--output-dir", str(output_dir.resolve()), "--run-name", f"{spec['name']}_{trial['id']}"]
+               *resume, "--output-dir", str(output_dir.resolve()), "--run-name", f"{spec['name']}_{trial['id']}"]
     environment = {**os.environ, "WANDB_RUN_GROUP": spec["name"], "WANDB_JOB_TYPE": trial["stage"],
                    "WANDB_TAGS": f"arm:{trial['arm']},model:{trial['model']}"}
     print("Trial", trial["id"], ":", " ".join(command), flush=True)
     started = time.time()
     returncode = subprocess.run(command, env=environment, cwd=str(REPOSITORY)).returncode
     result = {"id": trial["id"], "status": "failed", "returncode": returncode,
-              "wall_seconds": round(time.time() - started, 1), "finished": datetime.now().isoformat(timespec="seconds")}
+              "wall_seconds": round(time.time() - started, 1), "finished": datetime.now().isoformat(timespec="seconds"),
+              "resumed_from": source.name if source is not None else None}
     history_path = output_dir / "training_history.json"
     if returncode == 0 and history_path.is_file():
         history = read_json(history_path)
@@ -376,39 +396,17 @@ def command_finalize(args, _):
     print_submit(sweep, "seeds", len(seeds))
 
 
-def flatten(value, prefix=""):
-    if isinstance(value, dict):
-        out = {}
-        for key, item in value.items():
-            out.update(flatten(item, f"{prefix}{key}/"))
-        return out
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-        return {prefix.rstrip("/"): float(value)}
-    return {}
-
-
 def held_out_metrics(trainer, output_dir):
     """Headline held-out metrics of a finished run (best-validation checkpoint)."""
-    output_dir = Path(output_dir)
-    if trainer == "hood":
-        path = output_dir / "local_edit_metrics.json"
-        if not path.is_file():
-            return {}
-        from local_edit_metrics import local_edit_log_values
+    from deviator.metrics.scores import log_values
 
-        try:
-            values = local_edit_log_values(read_json(path), prefix="")
-        except (KeyError, TypeError) as error:
-            print(f"warning: {path} lacks a headline metric ({error!r}); its run has no held-out columns")
-            return {}
-        return {key.lstrip("/"): value for key, value in values.items()
-                if key.lstrip("/").split("/")[0] in ("test", "validation")}
-    path = output_dir / "benchmark_metrics.json"
+    path = Path(output_dir) / ("local_edit_metrics.json" if trainer == "hood" else "benchmark_metrics.json")
     if not path.is_file():
         return {}
-    metrics = read_json(path)
-    return {f"{split}/{group}/{key}": value for split, entry in metrics.items() if split != "train"
-            for group in ("curve", "effect") for key, value in flatten(entry.get(group, {})).items()}
+    payload = read_json(path)
+    # The same layout for both (deviator.metrics.scores): every held-out split's scores and baselines.
+    splits = payload["splits"] if trainer == "hood" else payload
+    return log_values({name: entry for name, entry in splits.items() if name != "train"})
 
 
 def command_report(args, _):
@@ -453,8 +451,8 @@ def command_report(args, _):
     summary = summary.loc[list(dict.fromkeys(order))].reset_index()
     summary.insert(1, "name", summary["arm"].map(ARM_NAMES))
     summary.to_csv(sweep / "summary.csv", index=False)
-    headline = [c for c in ("best_val_loss", "test/difference_r2", "test/hic_change_r2", "test/curve/r2",
-                            "test/effect/effect_r2") if c in metric_columns]
+    headline = [c for c in ("best_val_loss", "test/effect/effect_r2", "test/curve/relative_l2",
+                            "test/effect/change_mae_pct_points") if c in metric_columns]
     ablation = " The ablation is Deviator's selected configuration without its change path." if spec.get(
         "ablation") else ""
     lines = [f"# Sweep {spec['name']} ({spec['trainer']})", "",
@@ -485,10 +483,17 @@ def command_status(args, _):
             print_submit(sweep, stage, len(trials), pending)
 
 
+# sbatch options of the cluster this runs on: scripts/sweep.sbatch defaults to Delta's A40s; DeltaAI
+# (aarch64, GH200) needs its own account and partition.
+CLUSTER_SBATCH = {"x86_64": "", "aarch64": "--account=bbqg-dtai-gh --partition=ghx4 "}
+
+
 def print_submit(sweep, stage, count, indices=None):
     indices = list(range(count)) if indices is None else indices
     array = compress(indices)
-    print(f"  submit: sbatch --array={array} --export=ALL,SWEEP_DIR={sweep},SWEEP_STAGE={stage} sweep_delta.sbatch")
+    cluster = CLUSTER_SBATCH.get(platform.machine().lower(), "")
+    print(f"  submit: sbatch {cluster}--array={array} --export=ALL,SWEEP_DIR={os.path.abspath(sweep)},"
+          f"SWEEP_STAGE={stage} scripts/sweep.sbatch")
 
 
 def compress(indices):

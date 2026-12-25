@@ -3,16 +3,17 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 
 import sweep
-from toy_local_edits import SHARED_TRAINING_ARGS, write_dataset
+from toy_data import SHARED_TRAINING_ARGS, write_dataset
 
 
 def toy_trainer_args(root):
-    return ["--inp-dir", str(root / "inp_files"), "--impact-coords-path", str(root / "manifest_local_edits.csv"),
+    return ["--inp-dir", str(root / "inp_files"), "--manifest", str(root / "manifest_local_edits.csv"),
             "--acceleration-dir", str(root / "output_history_acc"), *SHARED_TRAINING_ARGS]
 
 
@@ -30,7 +31,6 @@ class SamplingTests(unittest.TestCase):
                 self.assertEqual(model, arm)
                 if arm == "deviator":
                     self.assertTrue(kwargs["change_path"])
-                    self.assertFalse(kwargs["change_locality"])
                 else:
                     self.assertEqual(kwargs["node_encoder"], arm)
                     self.assertFalse([key for key in kwargs if "change" in key or key.startswith("neighborhood")])
@@ -39,13 +39,34 @@ class SamplingTests(unittest.TestCase):
         model, kwargs = sweep.parse_trainer("hood", sweep.trainer_flags(sweep.ABLATION, {"lr": 3e-4}, {}))
         self.assertEqual((model, kwargs["change_path"]), ("deviator", False))
 
+    def test_resume_source_is_the_newest_attempt_with_a_config_and_a_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            trial = Path(directory) / "trials" / "screen_000_deviator_s42"
+            for stamp, files in (("20261225_100000", ["config.json", "last_model.pt"]),
+                                 ("20261225_110000_000001", ["config.json", "best_model.pt"]),
+                                 ("20261225_120000_000001", ["last_model.pt"]),  # stopped before its config
+                                 ("20261225_130000_000001", ["train.log"])):     # stopped before any epoch
+                attempt = trial.with_name(f"{trial.name}_attempt_{stamp}")
+                attempt.mkdir(parents=True)
+                for name in files:
+                    (attempt / name).write_text("x")
+            self.assertEqual(sweep.resume_source(trial).name, f"{trial.name}_attempt_20261225_110000_000001")
+            self.assertIsNone(sweep.resume_source(trial.with_name("screen_001_deviator_s42")))
+
+    def test_submit_line_carries_the_cluster(self):
+        for machine, expected in (("x86_64", "sbatch --array=0-2 "), ("aarch64", "sbatch --account=bbqg-dtai-gh "
+                                                                                 "--partition=ghx4 --array=0-2 ")):
+            with mock.patch("platform.machine", return_value=machine), mock.patch("builtins.print") as printed:
+                sweep.print_submit("sweeps/b3", "screen", 3)
+            self.assertIn(expected, printed.call_args[0][0])
+
     def test_slurm_array_ranges(self):
         self.assertEqual(sweep.compress([0, 1, 2, 5, 7, 8]), "0-2,5,7-8")
         self.assertEqual(sweep.compress([3]), "3")
 
-    def test_plan_refuses_a_second_impact_path_and_options_it_sets(self):
+    def test_plan_refuses_options_it_sets_for_each_trial(self):
         with tempfile.TemporaryDirectory() as directory:
-            for extra in (["--change-locality", "true"], ["--model", "transolver"], ["--seed", "1"]):
+            for extra in (["--model", "transolver"], ["--change-path", "false"], ["--seed", "1"]):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit):
                     sweep.main(["plan", "--sweep", str(Path(directory) / "s"), "--trainer", "hood", "--arms",
                                 "deviator", "--trials", "1", "--", *SHARED_TRAINING_ARGS, *extra])
@@ -99,8 +120,42 @@ class ProtocolTests(unittest.TestCase):
             summary = pd.read_csv(folder / "summary.csv")
             self.assertEqual(list(summary["arm"]), ["deviator", sweep.ABLATION, "meshgraphnet"])
             self.assertEqual(list(summary["seeds"]), [2, 2, 2])
-            self.assertIn("test/difference_r2_mean", summary.columns)
+            self.assertIn("test/effect/effect_r2_mean", summary.columns)
+            self.assertIn("test/curve/relative_l2_mean", summary.columns)
             self.assertIn("Deviator without its change path", (folder / "summary.md").read_text(encoding="utf-8"))
+
+    def test_a_stopped_trial_resumes_from_its_checkpoint(self):
+        import train_hood
+        from deviator.training import LAST_CHECKPOINT, Trainer
+        with tempfile.TemporaryDirectory() as directory:
+            root = write_dataset(Path(directory) / "data")
+            folder = Path(directory) / "sweep"
+            sweep.main(["plan", "--sweep", str(folder), "--trainer", "hood", "--arms", "deviator", "--trials", "1",
+                        "--keep", "1", "--epochs", "2", "--screen-epochs", "2", "--seeds", "42", "--",
+                        *toy_trainer_args(root), "--neighborhood-k", "3"])
+            spec = json.loads((folder / sweep.SPEC_FILE).read_text(encoding="utf-8"))
+            trial = json.loads((folder / "stage_screen.json").read_text(encoding="utf-8"))[0]
+            output_dir = folder / trial["output_dir"]
+            # The command run_trial runs, stopped by a time limit after its first epoch.
+            command = [*spec["trainer_args"], *trial["flags"], "--epochs", "2", "--seed", "42",
+                       "--output-dir", str(output_dir.resolve())]
+            original = Trainer.save_checkpoint
+
+            def save_then_stop(trainer, filename):
+                original(trainer, filename)
+                if Path(filename).name == LAST_CHECKPOINT and len(trainer.train_losses) == 1:
+                    raise RuntimeError("simulated time limit")
+
+            with mock.patch.object(Trainer, "save_checkpoint", save_then_stop), self.assertRaises(RuntimeError):
+                train_hood.main(command)
+            first_epoch = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertNotIn("resumed_after_epoch", first_epoch["training"])
+            sweep.main(["run", "--sweep", str(folder), "--stage", "screen", "--index", "0"])
+            result = sweep.result_of(folder, trial)
+            self.assertEqual((result["status"], result["epochs_run"]), ("ok", 2))
+            self.assertTrue(result["resumed_from"].startswith(output_dir.name + "_attempt_"))
+            saved = json.loads((output_dir / "config.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["training"]["resumed_after_epoch"], 1)
 
 
 if __name__ == "__main__":
