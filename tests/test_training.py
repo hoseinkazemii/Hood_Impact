@@ -26,6 +26,39 @@ def test_training_config_rejects_invalid_settings(tmp_path):
     assert config.describe()["optimizer"] == "AdamW"
 
 
+def test_validation_loss_weights_every_point_equally(tmp_path):
+    """A short last batch (the hood: 18 validation runs in batches of 8, 8 and 2) must not weigh its runs more."""
+    import torch
+
+    from deviator.training import Trainer
+
+    class ZeroModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1))
+
+        def forward(self, mesh, mesh_batch, load, time, time_batch, batch_size):
+            return torch.zeros_like(time) + self.weight
+
+    def batch(responses):
+        response = torch.tensor([value for run in responses for value in run])
+        return {"mesh": torch.zeros(1, 3), "mesh_batch": torch.zeros(1, dtype=torch.long),
+                "load": torch.zeros(len(responses), 3), "time": torch.zeros(len(response)),
+                "time_batch": torch.zeros(len(response), dtype=torch.long), "batch_size": len(responses),
+                "response": response}
+
+    runs = [[1.0, 1.0], [1.0, 1.0], [3.0, 3.0]]
+    scalers = SimpleNamespace(inverse_transform_response=lambda values: values)
+    trainer = Trainer(ZeroModel(), [], [batch(runs[:2]), batch(runs[2:])],
+                      TrainingConfig(output_dir=str(tmp_path), device="cpu"), scalers)
+    loss, mae = trainer.validate()
+    # Per point: (4 x 1 + 2 x 9) / 6; the old mean of the two batch means gave (1 + 9) / 2 = 5.
+    assert loss == pytest.approx(22 / 6)
+    assert mae == pytest.approx(10 / 6)
+    trainer.val_loader = [batch(runs)]
+    assert trainer.validate()[0] == pytest.approx(loss)
+
+
 # ---------------------------------------------------------------------------------- W&B settings
 def test_defaults_log_online_to_one_project():
     with mock.patch.dict(os.environ, {}, clear=True):

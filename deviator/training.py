@@ -105,18 +105,19 @@ class Trainer:
 
     @torch.no_grad()
     def validate(self) -> Tuple[float, float]:
-        """Validation loss (normalized MSE, mean over batches) and MAE in the response's units."""
+        """Validation loss (normalized MSE over every validation point: each batch weighted by its points, so
+        a short last batch does not overweight its runs) and MAE in the response's units."""
         self.model.eval()
-        total_loss, total_mae, total_points, num_batches = 0.0, 0.0, 0, 0
+        total_loss, total_mae, total_points = 0.0, 0.0, 0
         for batch in self.val_loader:
             prediction, target = forward_batch(self.model, batch, self.config.device)
-            total_loss += self.criterion(prediction, target).item()
+            points = len(target)
+            total_loss += self.criterion(prediction, target).item() * points
             prediction = self.scalers.inverse_transform_response(prediction.cpu().numpy())
             target = self.scalers.inverse_transform_response(target.cpu().numpy())
             total_mae += np.sum(np.abs(prediction - target))
-            total_points += len(target)
-            num_batches += 1
-        return total_loss / max(num_batches, 1), total_mae / max(total_points, 1)
+            total_points += points
+        return total_loss / max(total_points, 1), total_mae / max(total_points, 1)
 
     def train(self) -> Dict:
         """Train up to config.num_epochs, continuing after any completed (resumed) epochs."""
