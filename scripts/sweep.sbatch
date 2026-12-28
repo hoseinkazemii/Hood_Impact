@@ -38,7 +38,7 @@ set -eo pipefail
 
 cd "${SLURM_SUBMIT_DIR:?Submit with sbatch from the repository root}"
 : "${SWEEP_DIR:?Set SWEEP_DIR (the sweep directory) with --export=ALL,SWEEP_DIR=...,SWEEP_STAGE=...}"
-: "${SWEEP_STAGE:?Set SWEEP_STAGE to screen, full or seeds}"
+: "${SWEEP_STAGE:?Set SWEEP_STAGE to screen, lowlr, full or seeds}"
 : "${SLURM_ARRAY_TASK_ID:?Submit as an array job: sbatch --array=...}"
 # shellcheck source=cluster_env.sh
 source scripts/cluster_env.sh  # Delta or DeltaAI: module, venv, threads, WANDB_MODE (online)

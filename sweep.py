@@ -10,13 +10,18 @@ Protocol (the same for every arm, set once in ``plan``):
 
 1. screen   N random configurations per arm (seeded; one shared search space for the training knobs,
             one space per model), each trained for ``--screen-epochs`` (a short cosine schedule).
+   lowlr    optional: the best screen configuration of every arm again, at learning rates below the
+            sampled range (``--lrs``) with everything else fixed. It tests whether the range held an
+            arm back; its trials then compete in the promotion like the screen's.
 2. full     the ``--keep`` best screen configurations per arm by best validation loss, retrained for
             the full ``--epochs`` (successive halving with one cut).
 3. seeds    the best full configuration per arm, retrained with the other ``--seeds`` (the full run
             is the first seed). The ablation, Deviator without its change path, is trained here with
             Deviator's selected configuration on every seed (not tuned on its own; --no-ablation skips it).
 4. report   results.csv (every trial) and summary.csv / summary.md (seeds: mean and std of the
-            validation loss and of the held-out metrics).
+            validation loss and of the held-out metrics); for a benchmark also ood_report.md / .csv,
+            one table per held-out group beyond validation (test, ood_combo, ood_extent, siblings)
+            with every arm beside the simple references (scripts/benchmark_references.py).
 
 Selection uses only the validation loss (normalized MSE, the trainers' best checkpoint). The test
 split is read only by ``report``, after selection. Every trial trains with the same batch size and
@@ -27,8 +32,10 @@ over).
         --epochs 100 --screen-epochs 30 --seeds 42 43 44 -- --device cuda --time-subsample-stride 16
     python sweep.py status --sweep DIR       # prints the sbatch line of each unfinished stage
     sbatch --array=0-47 --export=ALL,SWEEP_DIR=DIR,SWEEP_STAGE=screen scripts/sweep.sbatch
-    python sweep.py promote --sweep DIR      # screen -> full
+    python sweep.py lower-lr --sweep DIR     # optional: screen -> lowlr; status prints its table
+    python sweep.py promote --sweep DIR      # screen (+ lowlr) -> full
     python sweep.py finalize --sweep DIR     # full -> seeds (+ ablation)
+    python scripts/benchmark_references.py --sweep DIR   # benchmarks: the references, once
     python sweep.py report --sweep DIR
 
 The printed sbatch lines carry DeltaAI's account and partition when the command runs on DeltaAI
@@ -58,7 +65,8 @@ import numpy as np
 
 REPOSITORY = Path(__file__).resolve().parent
 TRAINERS = {"hood": "train_hood.py", "benchmark": "train_benchmark.py"}
-STAGES = ("screen", "full", "seeds")
+STAGES = ("screen", "lowlr", "full", "seeds")
+SCREEN_STAGES = ("screen", "lowlr")  # what promote ranks; short runs, never scored on held-out data
 SPEC_FILE = "sweep.json"
 
 # The tuned arms (= --model of the trainers), and the ablation trained only in the seeds stage.
@@ -95,6 +103,25 @@ MODEL_SPACES = {
 # MeshGraphNet's "hidden" sets all five hidden widths together, as in PhysicsNeMo's examples.
 MGN_HIDDEN_KEYS = ("hidden_dim_processor", "hidden_dim_node_encoder", "hidden_dim_edge_encoder",
                    "hidden_dim_node_decoder")
+
+# The benchmarks' generalization report (ood_report.md): each held-out group beyond validation, as
+# named in benchmark_metrics.json, with the arms beside the simple references.
+REFERENCES_FILE = "references.json"  # scripts/benchmark_references.py
+OOD_GROUPS = {
+    "test": "test: designs like the training ones, in distribution",
+    "test/seen_positions": "test at the training load positions, in distribution",
+    "test/unseen_positions": "test at load positions no training design is solved at",
+    "ood_combo": "ood_combo: 3 features at once where training has 1-2, sizes within the training ranges",
+    "ood_extent": "ood_extent: 1-2 features, sizes up to 25% past the training ranges",
+    "siblings": "siblings: one feature's size in 5 steps, everything else fixed",
+}
+# (metric, label, format); the siblings group adds the size-sweep scores.
+OOD_METRICS = (("effect/effect_r2", "effect R²", "{:.3f}"), ("curve/relative_l2", "relative L2", "{:.4f}"),
+               ("effect/change_mae_pct_points", "headline change MAE (pct points)", "{:.2f}"))
+SIBLING_METRICS = (("sibling_sweeps/mean_rank_correlation", "rank correlation", "{:.3f}"),
+                   ("sibling_sweeps/median_range_ratio", "range ratio", "{:.3f}"))
+REFERENCE_NAMES = {"copy_base": "copy the base design", "nearest_design": "nearest training design",
+                   "mean_curve": "mean training curve at the load position", "ridge": "ridge on node offsets"}
 
 
 def write_json(path, payload):
@@ -340,13 +367,68 @@ def require_finished(sweep, trials, stage, allow_missing):
                          "them, or pass --allow-missing to rank only the finished ones")
 
 
-def command_promote(args, _):
+def started(sweep, stage):
+    """IDs of a planned stage's trials that have an output folder. Trial IDs repeat when a stage is
+    replanned, so a trained trial would pass for a new one with another configuration."""
+    trials = load_stage(sweep, stage) if stage_file(sweep, stage).exists() else []
+    return [trial["id"] for trial in trials if (Path(sweep) / trial["output_dir"]).exists()]
+
+
+def command_lower_lr(args, _):
+    """The best screen configuration of every arm at learning rates below the sampled range."""
     sweep = Path(args.sweep)
     spec = read_json(sweep / SPEC_FILE)
     screen = load_stage(sweep, "screen")
     require_finished(sweep, screen, "screen", args.allow_missing)
+    if stage_file(sweep, "lowlr").exists():
+        raise SystemExit("The lowlr stage is planned already; status prints what is left of it")
+    lowest = spec["search_space"]["training"]["lr"][1][0]
+    if not all(0 < lr < lowest for lr in args.lrs):
+        raise SystemExit(f"--lrs must lie below the screen's range, which starts at {lowest:g}")
+    trials = []
+    for arm in spec["arms"]:
+        best = ranked(sweep, [t for t in screen if t["arm"] == arm])
+        if not best:
+            raise SystemExit(f"{arm}: no screen trial finished")
+        loss, parent = best[0]
+        for lr in args.lrs:
+            entry = trial_entry("lowlr", len(trials), arm, {**parent["training"], "lr": lr},
+                                parent["model_options"], parent["seed"], parent["epochs"], parent=parent["id"])
+            entry["parameters"] = parent.get("parameters")
+            trials.append(entry)
+        print(f"{arm}: {parent['id']} (lr {parent['training']['lr']:.3g}, validation loss {loss:.4g}) again at lr "
+              f"{', '.join(f'{lr:g}' for lr in args.lrs)}")
+    write_json(stage_file(sweep, "lowlr"), trials)
+    print_submit(sweep, "lowlr", len(trials))
+
+
+def print_lower_lr(sweep):
+    """The lowlr stage beside the screen trial each arm's runs repeat: validation loss per learning rate."""
+    screen = {trial["id"]: trial for trial in load_stage(sweep, "screen")}
+    by_arm = {}
+    for trial in load_stage(sweep, "lowlr"):
+        by_arm.setdefault(trial["arm"], [screen[trial["parent"]]]).append(trial)
+    for arm, trials in by_arm.items():
+        cells = []
+        for trial in trials:
+            loss = (result_of(sweep, trial) or {}).get("best_val_loss")
+            cells.append(f"lr {trial['training']['lr']:.3g}: {'-' if loss is None else format(loss, '.4g')}")
+        print(f"  {arm}: " + " | ".join(cells))
+
+
+def command_promote(args, _):
+    sweep = Path(args.sweep)
+    spec = read_json(sweep / SPEC_FILE)
+    screen = []
+    for stage in SCREEN_STAGES:
+        if stage == "screen" or stage_file(sweep, stage).exists():
+            trials = load_stage(sweep, stage)
+            require_finished(sweep, trials, stage, args.allow_missing)
+            screen += trials
     if stage_file(sweep, "full").exists() and not args.force:
         raise SystemExit("The full stage is planned already (--force replans it)")
+    if started(sweep, "full"):
+        raise SystemExit(f"Full trials have started ({started(sweep, 'full')[:3]}...); the stage cannot be replanned")
     full = []
     for arm in spec["arms"]:
         best = ranked(sweep, [t for t in screen if t["arm"] == arm])[:spec["keep"]]
@@ -429,7 +511,7 @@ def command_report(args, _):
                    "parameters": parameters.get("total"),
                    "node_encoder_parameters": parameters.get("node_encoder"),
                    "config": json.dumps({**trial["training"], **trial["model_options"]}, sort_keys=True)}
-            if stage != "screen" and result["status"] == "ok":
+            if stage not in SCREEN_STAGES and result["status"] == "ok":
                 row.update(held_out_metrics(spec["trainer"], sweep / trial["output_dir"]))
             rows.append(row)
     table = pd.DataFrame(rows)
@@ -455,8 +537,10 @@ def command_report(args, _):
                             "test/effect/change_mae_pct_points") if c in metric_columns]
     ablation = " The ablation is Deviator's selected configuration without its change path." if spec.get(
         "ablation") else ""
+    extra = (len(load_stage(sweep, "lowlr")) // len(spec["arms"]) if stage_file(sweep, "lowlr").exists() else 0)
+    lower = f" (+ {extra} at lower learning rates)" if extra else ""
     lines = [f"# Sweep {spec['name']} ({spec['trainer']})", "",
-             f"{spec['trials_per_arm']} screen trials per arm x {spec['screen_epochs']} epochs, best "
+             f"{spec['trials_per_arm']} screen trials per arm{lower} x {spec['screen_epochs']} epochs, best "
              f"{spec['keep']} retrained for {spec['epochs']} epochs, best of those on seeds {spec['seeds']}. "
              f"Selection: validation loss only.{ablation}", "",
              "| model | seeds | parameters | " + " | ".join(headline) + " |",
@@ -468,6 +552,87 @@ def command_report(args, _):
         lines.append(f"| {row['name']} | {row['seeds']} | {count} | " + " | ".join(cells) + " |")
     (sweep / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
+    if spec["trainer"] == "benchmark":
+        write_ood_report(sweep, spec, final, order)
+
+
+def lookup(entry, path):
+    """entry["a"]["b"] for path "a/b"; None if a key is missing."""
+    for key in path.split("/"):
+        entry = entry.get(key) if isinstance(entry, dict) else None
+    return entry
+
+
+def reference_rows(final, references, group, metrics):
+    """[(reference, {metric: value})] on one group: from references.json, or without it the two
+    baselines every trial scores itself (copying the base, the nearest training design)."""
+    if references is not None:
+        entries = references.get(group, {}).get("references", {})
+        return [(name, {metric: lookup(entries[name], metric) for metric, _, _ in metrics})
+                for name in REFERENCE_NAMES if name in entries]
+    rows = []
+    for name in ("copy_base", "nearest_design"):
+        values = {}
+        for metric, _, _ in metrics:
+            column = f"{group}/baselines/{name}/{metric}"
+            finite = final[column].dropna() if column in final else []
+            values[metric] = float(finite.iloc[0]) if len(finite) else None
+        if any(value is not None for value in values.values()):
+            rows.append((name, values))
+    return rows
+
+
+def write_ood_report(sweep, spec, final, order):
+    """ood_report.md / ood_report.csv of a benchmark sweep: one table per held-out group beyond
+    validation, every arm (mean ± std over its seeds) beside the simple references."""
+    import pandas as pd
+
+    groups = [group for group in OOD_GROUPS if f"{group}/runs" in final.columns]
+    if "test/seen_positions" in groups:
+        groups.remove("test")  # shown as its seen and unseen load positions
+    if not groups:
+        return
+    path = sweep / REFERENCES_FILE
+    payload = read_json(path) if path.is_file() else None
+    references = payload["groups"] if payload else None
+    source = (f"{REFERENCES_FILE} (scripts/benchmark_references.py; ridge: {payload['ridge']['components']} "
+              f"components, alpha {payload['ridge']['alpha']:g}, chosen on validation)" if payload else
+              "the trials' own baselines only; run scripts/benchmark_references.py for the mean curve and the ridge")
+    lines = [f"# Sweep {spec['name']}: held-out generalization", "",
+             f"Each arm: its selected configuration (by validation loss only) on seeds {spec['seeds']}, mean ± std. "
+             "No group below was used for training or selection. effect R²: 0 = copying the base design, "
+             f"1 = perfect. References in italics, from {source}."]
+    records = []
+    for group in groups:
+        metrics = OOD_METRICS + (SIBLING_METRICS if group == "siblings" else ())
+        runs = final[f"{group}/runs"].dropna()
+        lines += ["", f"## {OOD_GROUPS[group]} ({int(runs.iloc[0]):,} runs)", "",
+                  "| | seeds | " + " | ".join(label for _, label, _ in metrics) + " |",
+                  "|---|---|" + "---|" * len(metrics)]
+        for arm in order:
+            trials = final[final["arm"] == arm]
+            record, cells = {"group": group, "name": ARM_NAMES[arm], "kind": "model", "seeds": len(trials)}, []
+            for metric, _, form in metrics:
+                column = f"{group}/{metric}"
+                values = trials[column].dropna() if column in trials else pd.Series(dtype=float)
+                mean, std = (values.mean(), values.std()) if len(values) else (np.nan, np.nan)
+                record[f"{metric}_mean"], record[f"{metric}_std"] = mean, std
+                cells.append("–" if not np.isfinite(mean) else
+                             form.format(mean) + (f" ± {form.format(std)}" if np.isfinite(std) else ""))
+            records.append(record)
+            lines.append(f"| {ARM_NAMES[arm]} | {len(trials)} | " + " | ".join(cells) + " |")
+        for name, values in reference_rows(final, references, group, metrics):
+            record, cells = {"group": group, "name": REFERENCE_NAMES[name], "kind": "reference"}, []
+            for metric, _, form in metrics:
+                value = values.get(metric)
+                finite = value is not None and np.isfinite(value)
+                record[f"{metric}_mean"] = value if finite else np.nan
+                cells.append(form.format(value) if finite else "–")
+            records.append(record)
+            lines.append(f"| *{REFERENCE_NAMES[name]}* | – | " + " | ".join(cells) + " |")
+    pd.DataFrame(records).to_csv(sweep / "ood_report.csv", index=False)
+    (sweep / "ood_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(lines))
 
 
 def command_status(args, _):
@@ -481,6 +646,8 @@ def command_status(args, _):
         pending = [i for i, s in enumerate(states) if s != "ok"]
         if pending:
             print_submit(sweep, stage, len(trials), pending)
+        if stage == "lowlr":
+            print_lower_lr(sweep)
 
 
 # sbatch options of the cluster this runs on: scripts/sweep.sbatch defaults to Delta's A40s; DeltaAI
@@ -549,12 +716,17 @@ def main(argv=None):
         command.add_argument("--sweep", required=True)
         command.add_argument("--allow-missing", action="store_true")
         command.add_argument("--force", action="store_true")
+    lower = commands.add_parser("lower-lr", help="screen -> lowlr: each arm's best configuration at lower lr")
+    lower.add_argument("--sweep", required=True)
+    lower.add_argument("--lrs", type=float, nargs="+", default=[5e-5, 2e-5])
+    lower.add_argument("--allow-missing", action="store_true")
     for name in ("report", "status"):
         commands.add_parser(name).add_argument("--sweep", required=True)
     args = parser.parse_args(argv)
     if trainer_args and args.command not in ("plan", "run"):
         parser.error("trainer arguments after -- belong to plan (or run)")
     handler = {"plan": command_plan, "run": command_run, "promote": command_promote, "finalize": command_finalize,
+               "lower-lr": command_lower_lr,
                "report": command_report, "status": command_status}[args.command]
     handler(args, trainer_args)
 

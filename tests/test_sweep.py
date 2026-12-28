@@ -124,6 +124,60 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("test/curve/relative_l2_mean", summary.columns)
             self.assertIn("Deviator without its change path", (folder / "summary.md").read_text(encoding="utf-8"))
 
+    def test_lower_learning_rates_repeat_the_best_screen_trial_and_compete_in_the_promotion(self):
+        def finish(folder, trial, loss):
+            sweep.write_json(folder / trial["output_dir"] / "sweep_result.json",
+                             {"id": trial["id"], "status": "ok", "best_val_loss": loss})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = write_dataset(Path(directory) / "data")
+            folder = Path(directory) / "sweep"
+            sweep.main(["plan", "--sweep", str(folder), "--trainer", "hood", "--arms", "deviator", "meshgraphnet",
+                        "--trials", "3", "--keep", "2", "--epochs", "2", "--screen-epochs", "1", "--seeds", "42",
+                        "--", *toy_trainer_args(root), "--wandb-mode", "disabled"])
+            screen = sweep.load_stage(folder, "screen")
+            with self.assertRaises(SystemExit):  # the screen has not finished
+                sweep.main(["lower-lr", "--sweep", str(folder)])
+            for trial, loss in zip(screen, (0.3, 0.1, 0.2, 0.6, 0.5, 0.4)):
+                finish(folder, trial, loss)
+            sweep.main(["promote", "--sweep", str(folder)])  # promoted before the lower rates were planned
+            with self.assertRaises(SystemExit):  # inside the screen's range
+                sweep.main(["lower-lr", "--sweep", str(folder), "--lrs", "2e-4"])
+            sweep.main(["lower-lr", "--sweep", str(folder)])
+            low = sweep.load_stage(folder, "lowlr")
+            self.assertEqual([(t["parent"], t["training"]["lr"]) for t in low],
+                             [(screen[1]["id"], 5e-5), (screen[1]["id"], 2e-5),
+                              (screen[5]["id"], 5e-5), (screen[5]["id"], 2e-5)])
+            for trial, parent in zip(low, (screen[1], screen[1], screen[5], screen[5])):
+                # Only the learning rate differs from the repeated trial, in the trainer's flags too.
+                self.assertEqual({**trial["training"], "lr": parent["training"]["lr"]}, parent["training"])
+                self.assertEqual([trial[key] for key in ("model_options", "seed", "epochs", "arm")],
+                                 [parent[key] for key in ("model_options", "seed", "epochs", "arm")])
+                differ = [(a, b) for a, b in zip(trial["flags"], parent["flags"]) if a != b]
+                self.assertEqual(differ, [(str(trial["training"]["lr"]), str(parent["training"]["lr"]))])
+            with self.assertRaises(SystemExit):  # planned once
+                sweep.main(["lower-lr", "--sweep", str(folder)])
+            with self.assertRaises(SystemExit):  # the lower rates have not finished
+                sweep.main(["promote", "--sweep", str(folder), "--force"])
+            sweep.main(["run", "--sweep", str(folder), "--stage", "lowlr", "--index", "0"])  # the real trainer
+            self.assertEqual(sweep.result_of(folder, low[0])["status"], "ok")
+            for trial, loss in zip(low, (0.05, 0.9, 0.45, 0.7)):
+                finish(folder, trial, loss)
+            with mock.patch("builtins.print") as printed:
+                sweep.main(["status", "--sweep", str(folder)])
+            table = "\n".join(str(call.args[0]) for call in printed.call_args_list)
+            self.assertIn("lr 5e-05: 0.05 | lr 2e-05: 0.9", table)
+            with self.assertRaises(SystemExit):  # planned already
+                sweep.main(["promote", "--sweep", str(folder)])
+            sweep.main(["promote", "--sweep", str(folder), "--force"])
+            full = sweep.load_stage(folder, "full")
+            self.assertEqual([t["parent"] for t in full],
+                             [low[0]["id"], screen[1]["id"], screen[5]["id"], low[2]["id"]])
+            self.assertEqual(full[0]["training"]["lr"], 5e-5)
+            finish(folder, full[0], 0.01)
+            with self.assertRaises(SystemExit):  # a started full stage keeps its plan
+                sweep.main(["promote", "--sweep", str(folder), "--force"])
+
     def test_a_stopped_trial_resumes_from_its_checkpoint(self):
         import train_hood
         from deviator.training import LAST_CHECKPOINT, Trainer
