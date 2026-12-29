@@ -114,6 +114,10 @@ Every model gets the load location the same way, through the shared pooling FiLM
 A baseline's options go in `--model-options` (JSON, PhysicsNeMo's names); Deviator's own
 options are refused for a baseline.
 
+The baselines read the design's mesh only; the main comparison gives them no change information.
+A side experiment (`--base-geometry true`, baselines only) also gives them each node's
+displacement from the base design, as three more node features.
+
 A run directory (`runs/hood/<timestamp>` by default) holds `config.json`, `splits.json`,
 `scalers.joblib`, `prediction_times.npy`, `best_model.pt`, `last_model.pt`,
 `training_history.json`, the change-node table and detector (Deviator), and per checkpoint
@@ -141,10 +145,18 @@ SWEEP=/projects/bbqg/$USER/sweeps/hood_v1                # on /projects: homes a
 python sweep.py plan --sweep $SWEEP --trainer hood --trials 12 --keep 3 \
     --epochs 100 --screen-epochs 30 --seeds 42 43 44 -- --device cuda
 sbatch --array=0-47 --export=ALL,SWEEP_DIR=$SWEEP,SWEEP_STAGE=screen scripts/sweep.sbatch
+python sweep.py lower-lr --sweep $SWEEP     # optional: submit the printed line (lowlr stage)
 python sweep.py promote  --sweep $SWEEP     # submit the printed line (full stage)
 python sweep.py finalize --sweep $SWEEP     # submit the printed line (seeds + ablation)
+python sweep.py base-geometry --sweep $SWEEP  # optional: submit the printed line (basegeo stage)
 python sweep.py report   --sweep $SWEEP     # results.csv, summary.csv, summary.md
 ```
+
+- `lower-lr` repeats every model's best screen configuration at learning rates below the sampled
+  range; these trials then compete in `promote`.
+- `base-geometry` is the side experiment: each baseline's selected configuration, not tuned again,
+  on every seed with `--base-geometry true`. It never changes the selection or `summary.*`;
+  `report` writes it to `base_geometry.md` / `.csv`.
 
 Run `plan`, `promote`, `finalize` and `status` on the cluster that trains: on DeltaAI the
 printed sbatch lines carry `--account=bbqg-dtai-gh --partition=ghx4`. A trial stopped by the

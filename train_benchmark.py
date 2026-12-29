@@ -46,7 +46,7 @@ import torch
 
 from deviator.data.benchmarks import (
     BASE_DESIGN_ID, EVALUATION_SPLITS, BenchmarkBundle, base_reference, benchmark_splits, change_detector,
-    design_changes, load_benchmark_data,
+    design_changes, load_benchmark_data, model_mesh,
 )
 from deviator.data.dataset import SCALERS_FILE, EpochSampler, Scalers, make_loader, subset, validate_data
 from deviator.inference import TIMES_FILE
@@ -369,6 +369,11 @@ def main(argv=None):
             saved_config["design_change"] = {"registration": registration, "file": TABLE_FILE,
                                              "detector_file": DETECTOR_FILE,
                                              "static_channels": list(STATIC_CHANNELS)}
+        elif args.base_geometry:
+            saved_config["base_geometry"] = scalers.fit_displacement(
+                model_mesh(bundle.base_xyz), (bundle.mesh(d) for d in splits["train"]["design_ids"]))
+            logger.info("Base geometry: %s reads the mesh, each node's displacement from the base design / %.3f mm "
+                        "and the load point", title, scalers.displacement_scale)
         else:
             logger.info("No change path: %s reads the mesh and the load point only", title)
         # MeshGraphNet's mesh edges: every design shares the base mesh's elements.

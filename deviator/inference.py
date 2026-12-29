@@ -82,8 +82,11 @@ class Predictor:
             model.register_mesh_graph(normalized_mesh, cells)
         if model.neighborhood_blocks:
             model.neighbor_cache.register_geometry(mesh, normalized_mesh * model.mesh_scale, model.neighborhood_k)
+        # A baseline of the side experiment reads the design's displacement from the base design, node by node.
+        displacement = tensor(self.scalers.transform_displacement(mesh)) if model.base_geometry else None
         prediction = model(normalized_mesh, torch.zeros(len(mesh), dtype=torch.long, device=self.device),
                            tensor(self.scalers.transform_load(load)).unsqueeze(0),
                            tensor(self.scalers.transform_time(times)),
-                           torch.zeros(len(times), dtype=torch.long, device=self.device), batch_size=1)
+                           torch.zeros(len(times), dtype=torch.long, device=self.device), batch_size=1,
+                           displacement=displacement)
         return self.scalers.inverse_transform_response(prediction.cpu().numpy())

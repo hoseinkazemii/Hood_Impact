@@ -64,6 +64,17 @@ def test_references_match_the_trainers_baselines_and_fill_the_report(tmp_path, c
     assert list(table[(table["kind"] == "reference") & (table["group"] == "siblings")]["name"]) == list(
         sweep.REFERENCE_NAMES.values())
 
+    # The side experiment's tables: each baseline followed by itself with the base geometry.
+    runs = pd.concat([final.assign(arm=arm, best_val_loss=0.1, parameters=10)
+                      for arm in ("deviator", "transolver", "transolver_base_geometry")], ignore_index=True)
+    before = (folder / "ood_report.md").read_bytes()
+    sweep.write_base_geometry_report(folder, spec, runs, ["deviator", "transolver"])
+    names = ["Deviator", "Transolver", "Transolver + base geometry"]
+    assert list(pd.read_csv(folder / "base_geometry.csv")["name"]) == names
+    table = pd.read_csv(folder / "base_geometry_ood.csv")
+    assert list(table[(table["kind"] == "model") & (table["group"] == "siblings")]["name"]) == names
+    assert (folder / "ood_report.md").read_bytes() == before
+
     # Without references.json: the trials' own two baselines.
     (folder / sweep.REFERENCES_FILE).unlink()
     sweep.write_ood_report(folder, spec, final, ["deviator"])

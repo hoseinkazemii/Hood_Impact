@@ -38,6 +38,12 @@ class SamplingTests(unittest.TestCase):
         # The ablation: Deviator's flags with the change path off.
         model, kwargs = sweep.parse_trainer("hood", sweep.trainer_flags(sweep.ABLATION, {"lr": 3e-4}, {}))
         self.assertEqual((model, kwargs["change_path"]), ("deviator", False))
+        # The side experiment's arms: a baseline's flags with the base geometry, which no main arm gets.
+        for arm, base in sweep.BASE_GEOMETRY_ARMS.items():
+            model, kwargs = sweep.parse_trainer("hood", sweep.trainer_flags(arm, {"lr": 3e-4}, {}))
+            self.assertEqual((model, kwargs["base_geometry"]), (base, True))
+            self.assertFalse(sweep.parse_trainer("hood", sweep.trainer_flags(base, {}, {}))[1]["base_geometry"])
+        self.assertFalse(set(sweep.BASE_GEOMETRY_ARMS) & set(sweep.ARMS))
 
     def test_resume_source_is_the_newest_attempt_with_a_config_and_a_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -66,7 +72,8 @@ class SamplingTests(unittest.TestCase):
 
     def test_plan_refuses_options_it_sets_for_each_trial(self):
         with tempfile.TemporaryDirectory() as directory:
-            for extra in (["--model", "transolver"], ["--change-path", "false"], ["--seed", "1"]):
+            for extra in (["--model", "transolver"], ["--change-path", "false"], ["--seed", "1"],
+                          ["--base-geometry", "true"]):
                 with self.subTest(extra=extra), self.assertRaises(SystemExit):
                     sweep.main(["plan", "--sweep", str(Path(directory) / "s"), "--trainer", "hood", "--arms",
                                 "deviator", "--trials", "1", "--", *SHARED_TRAINING_ARGS, *extra])
@@ -99,7 +106,12 @@ class ProtocolTests(unittest.TestCase):
                 self.assertEqual(trial["parent"], min(losses, key=losses.get))
                 self.assertEqual(trial["epochs"], 2)
             sweep.main(["run", "--sweep", str(folder), "--stage", "full", "--all"])
+            with self.assertRaises(SystemExit):  # nothing selected yet
+                sweep.main(["base-geometry", "--sweep", str(folder)])
             sweep.main(["finalize", "--sweep", str(folder)])
+            sweep.main(["base-geometry", "--sweep", str(folder)])
+            sweep.main(["finalize", "--sweep", str(folder), "--force"])  # a new selection drops the unstarted plan
+            self.assertFalse((folder / "stage_basegeo.json").exists())
             seeds = json.loads((folder / "stage_seeds.json").read_text(encoding="utf-8"))
             # Seed 42 of each arm is its full run; seed 43 is new. The ablation runs on both seeds
             # with Deviator's selected configuration.
@@ -123,6 +135,34 @@ class ProtocolTests(unittest.TestCase):
             self.assertIn("test/effect/effect_r2_mean", summary.columns)
             self.assertIn("test/curve/relative_l2_mean", summary.columns)
             self.assertIn("Deviator without its change path", (folder / "summary.md").read_text(encoding="utf-8"))
+
+            # The side experiment: the selected baseline on both seeds, given the base geometry.
+            main_reports = {name: (folder / name).read_bytes() for name in ("summary.csv", "summary.md")}
+            self.assertFalse((folder / "base_geometry.md").exists())
+            sweep.main(["base-geometry", "--sweep", str(folder)])
+            side = sweep.load_stage(folder, "basegeo")
+            baseline = next(t for t in full if t["arm"] == "meshgraphnet")
+            self.assertEqual([(t["arm"], t["model"], t["seed"], t["parent"]) for t in side],
+                             [("meshgraphnet_base_geometry", "meshgraphnet", seed, baseline["id"]) for seed in (42, 43)])
+            for trial in side:
+                self.assertEqual(trial["flags"], [*baseline["flags"], "--base-geometry", "true"])
+                self.assertEqual(trial["epochs"], baseline["epochs"])
+            sweep.main(["run", "--sweep", str(folder), "--stage", "basegeo", "--all"])
+            config = json.loads((folder / side[0]["output_dir"] / "config.json").read_text(encoding="utf-8"))
+            self.assertTrue(config["architecture"]["kwargs"]["base_geometry"])
+            for command in (["base-geometry"], ["finalize", "--force"]):  # started: the plan and selection stand
+                with self.assertRaises(SystemExit):
+                    sweep.main([*command, "--sweep", str(folder)])
+            sweep.main(["report", "--sweep", str(folder)])
+            for name, content in main_reports.items():  # the main comparison is untouched
+                self.assertEqual((folder / name).read_bytes(), content, name)
+            table = pd.read_csv(folder / "base_geometry.csv")
+            self.assertEqual(list(table["arm"]), ["deviator", sweep.ABLATION, "meshgraphnet",
+                                                  "meshgraphnet_base_geometry"])
+            self.assertEqual(list(table["seeds"]), [2, 2, 2, 2])
+            self.assertTrue(np.isfinite(table["test/effect/effect_r2_mean"]).all())
+            self.assertIn("| MeshGraphNet + base geometry | 2 |",
+                          (folder / "base_geometry.md").read_text(encoding="utf-8"))
 
     def test_lower_learning_rates_repeat_the_best_screen_trial_and_compete_in_the_promotion(self):
         def finish(folder, trial, loss):

@@ -114,7 +114,9 @@ class SharedNetwork(nn.Module):
       measured in units of the mesh's median distance to its k-th neighbour.
     * a literature baseline (baselines.BaselineNodeEncoder, options in
       ``node_encoder_options``); MeshGraphNet reads each design's mesh edges from
-      ``mesh_graphs`` (a MeshEdgeTable, see register_mesh_graph).
+      ``mesh_graphs`` (a MeshEdgeTable, see register_mesh_graph). ``base_geometry=True``
+      (a side experiment, baselines only) adds each node's displacement from the base design
+      to its input features (``displacement`` in forward).
 
     Load conditioning, the same for every node encoder and every model: the load location
     (normalized, (2,)) is embedded once (``load_embedding``) and FiLM-modulates the
@@ -147,6 +149,7 @@ class SharedNetwork(nn.Module):
         fourier_max_frequency_hz: float = 640.0,
         node_encoder: str = "neighborhood",
         node_encoder_options: dict | None = None,
+        base_geometry: bool = False,
     ):
         super().__init__()
         integer_options = {
@@ -180,6 +183,9 @@ class SharedNetwork(nn.Module):
                                  "encoder takes neighborhood_layers and neighborhood_k")
             node_encoder_options = None
             neighborhood_layers = 2 if neighborhood_layers is None else neighborhood_layers
+            if base_geometry:
+                raise ValueError("base_geometry is a baseline's extra input; Deviator compares a design with the "
+                                 "base design in its change path")
         else:
             if neighborhood_layers:
                 raise ValueError(f"neighborhood_layers belong to Deviator's node encoder; "
@@ -196,6 +202,7 @@ class SharedNetwork(nn.Module):
         self.neighborhood_k = neighborhood_k
         self.node_encoder = node_encoder
         self.node_encoder_options = node_encoder_options
+        self.base_geometry = bool(base_geometry)
 
         # The training mesh scaler, kept in the checkpoint: neighbour offsets and the
         # baselines' isotropic positions are measured in physical (unscaled) proportions.
@@ -249,7 +256,8 @@ class SharedNetwork(nn.Module):
         self.mesh_graphs = None  # MeshEdgeTable; plain attribute, derived from the designs' cells
         self.needs_mesh_edges = node_encoder == "meshgraphnet"
         if node_encoder != "neighborhood":
-            self.baseline_encoder = BaselineNodeEncoder(node_encoder, width, node_encoder_options)
+            self.baseline_encoder = BaselineNodeEncoder(node_encoder, width, node_encoder_options,
+                                                        in_dim=6 if self.base_geometry else 3)
             if self.baseline_encoder.ball_query_count:
                 # GeoTransolver's ball queries: exact nearest neighbours on the training device, kept per mesh.
                 self.ball_query_cache = NeighborGraphCache(capacity=256, device_knn=True)
@@ -314,8 +322,9 @@ class SharedNetwork(nn.Module):
         if not self.mesh_graphs.known(normalized_mesh):
             self.mesh_graphs.register(normalized_mesh, cells)
 
-    def encode_nodes(self, mesh: Tensor) -> Tensor:
-        """(N, width) node features of one normalized mesh (N, 3). The load is not an input."""
+    def encode_nodes(self, mesh: Tensor, displacement: Tensor | None = None) -> Tensor:
+        """(N, width) node features of one normalized mesh (N, 3), with ``base_geometry`` also of its
+        nodes' displacement from the base design (N, 3). The load is not an input."""
         if self.baseline_encoder is None:
             nodes = self.node_embedding(mesh)
             if self.neighborhood_blocks:
@@ -330,15 +339,16 @@ class SharedNetwork(nn.Module):
                 raise RuntimeError("MeshGraphNet has no mesh edges: register the designs' cells first "
                                    "(meshgraphnet.register_mesh_graphs, or register_mesh_graph)")
             edges = self.mesh_graphs.edges(mesh)
-        return self.baseline_encoder(mesh, positions, neighbors, edges)
+        features = mesh if displacement is None else torch.cat((mesh, displacement), dim=-1)
+        return self.baseline_encoder(features, positions, neighbors, edges)
 
-    def _encode_mesh(self, mesh: Tensor, condition: Tensor) -> Tensor:
+    def _encode_mesh(self, mesh: Tensor, condition: Tensor, displacement: Tensor | None = None) -> Tensor:
         """(num_latents, width) memory tokens of one mesh under one load.
 
         The node features come from the mesh alone; the load enters here, the same way
         for every model: FiLM on the pooling queries (``condition``).
         """
-        nodes = self.encode_nodes(mesh)
+        nodes = self.encode_nodes(mesh, displacement)
         # Normalize before modulation so no immediate LayerNorm removes the FiLM scale/shift.
         query = self.mesh_query(self.load_film(self.query_norm(self.latent_queries), condition))
         head_width = self.width // self.num_heads
@@ -365,7 +375,7 @@ class SharedNetwork(nn.Module):
         raise NotImplementedError("_decoder_context returned a context without a reader")
 
     def _validate_inputs(self, mesh: Tensor, mesh_batch: Tensor, load: Tensor, time: Tensor, time_batch: Tensor,
-                         batch_size: int) -> None:
+                         batch_size: int, displacement: Tensor | None = None) -> None:
         if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
             raise ValueError("batch_size must be a positive integer")
         if mesh.ndim != 2 or mesh.shape[1] != 3 or mesh.shape[0] == 0:
@@ -374,11 +384,19 @@ class SharedNetwork(nn.Module):
             raise ValueError(f"load must have shape (batch_size, {LOAD_DIM})")
         if time.ndim != 1 or time.numel() == 0:
             raise ValueError("time must be a nonempty flat tensor")
-        for name, value in (("mesh", mesh), ("load", load), ("time", time)):
+        if (displacement is not None) != self.base_geometry:
+            raise ValueError("displacement is the input of a baseline with base_geometry=True: give it to that model, "
+                             "and to no other")
+        inputs = [("mesh", mesh), ("load", load), ("time", time)]
+        if displacement is not None:
+            if displacement.shape != mesh.shape:
+                raise ValueError("displacement must have the mesh's shape (N, 3)")
+            inputs.append(("displacement", displacement))
+        for name, value in inputs:
             if not value.is_floating_point() or not torch.isfinite(value).all():
                 raise ValueError(f"{name} must contain finite floating-point values")
             if value.device != mesh.device or value.dtype != mesh.dtype:
-                raise ValueError("mesh, load and time must share a device and dtype")
+                raise ValueError("mesh, load, time (and displacement) must share a device and dtype")
         for name, membership, count in (("mesh_batch", mesh_batch, mesh.shape[0]),
                                         ("time_batch", time_batch, time.shape[0])):
             if membership.shape != (count,) or membership.dtype not in (torch.int32, torch.int64):
@@ -391,7 +409,7 @@ class SharedNetwork(nn.Module):
                 raise ValueError(f"{name} must include at least one entry for every sample")
 
     def forward(self, mesh: Tensor, mesh_batch: Tensor, load: Tensor, time: Tensor, time_batch: Tensor,
-                batch_size: int | None = None) -> Tensor:
+                batch_size: int | None = None, displacement: Tensor | None = None) -> Tensor:
         """Return one normalized response value per input time, in the same order.
 
         Args:
@@ -401,17 +419,22 @@ class SharedNetwork(nn.Module):
             time: normalized output times, (sum_times,).
             time_batch: sample of every time, (sum_times,).
             batch_size: B; inferred from ``load`` when omitted.
+            displacement: only with ``base_geometry``: every node's scaled displacement from the
+                base design, (sum_nodes, 3).
         """
         if batch_size is None:
             if load.ndim != 2:
                 raise ValueError(f"load must have shape (batch_size, {LOAD_DIM})")
             batch_size = load.shape[0]
-        self._validate_inputs(mesh, mesh_batch, load, time, time_batch, batch_size)
+        self._validate_inputs(mesh, mesh_batch, load, time, time_batch, batch_size, displacement)
         condition = self.load_embedding(load)
 
         # Encoding each mesh separately avoids padding tens of thousands of nodes;
         # only the compact memory and the short time sequences are batched.
-        memory = torch.stack([self._encode_mesh(mesh[mesh_batch == b], condition[b]) for b in range(batch_size)])
+        memory = torch.stack([
+            self._encode_mesh(mesh[mesh_batch == b], condition[b],
+                              None if displacement is None else displacement[mesh_batch == b])
+            for b in range(batch_size)])
         for block in self.latent_blocks:
             memory = block(memory)
         memory = self.memory_norm(memory)

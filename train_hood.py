@@ -14,7 +14,9 @@ unedited base hood, is the reference the edit effects are measured from; with
 ``--model deviator`` (default) is this work: its node encoder and its change path. A baseline
 (``--model transolver|geotransolver|meshgraphnet``) is the same network with the baseline's node
 encoder, no change path and the same load conditioning; its options go in ``--model-options``
-(JSON, PhysicsNeMo's names), and Deviator's own options are refused for it.
+(JSON, PhysicsNeMo's names), and Deviator's own options are refused for it. ``--base-geometry
+true`` (a baseline only, the side experiment of sweep.py base-geometry) also gives it each
+node's displacement from the base design.
 
 Outputs (--output-dir, default runs/hood/<timestamp>): config.json, splits.json,
 scalers.joblib, prediction_times.npy, best_model.pt, last_model.pt, training_history.json,
@@ -301,6 +303,11 @@ def main(argv=None):
         if model.change_path:
             saved_config["design_change"] = register_change_nodes(model, data, splits, scalers, geometry, base_deck,
                                                                   source_dir, output_dir, logger)
+        elif args.base_geometry:
+            saved_config["base_geometry"] = scalers.fit_displacement(
+                geometry.base_xyz, (geometry.mesh(d) for d in splits["train"]["design_ids"]))
+            logger.info("Base geometry: %s reads the mesh, each node's displacement from design 6 / %.3f mm and the "
+                        "impact location", title, scalers.displacement_scale)
         else:
             logger.info("No change path: %s reads the mesh and the impact location only", title)
         # MeshGraphNet's mesh edges: the inner panel's elements (one set for every design).
@@ -470,11 +477,12 @@ def gpu_probe(args, probe, design, change, geometry, cache_directory):
         model.neighbor_cache.directory = Path(cache_directory)
         model.neighbor_cache.register_geometry(mesh_mm, mesh * model.mesh_scale, model.neighborhood_k)
 
-    def forward(nodes):
+    def forward(nodes, nodes_mm):
+        displacement = torch.as_tensor(nodes_mm - geometry.base_xyz, device="cuda") if args.base_geometry else None
         return model(nodes, torch.zeros(len(nodes), device="cuda", dtype=torch.long), load, time,
-                     torch.zeros(len(time), device="cuda", dtype=torch.long), batch_size=1)
+                     torch.zeros(len(time), device="cuda", dtype=torch.long), batch_size=1, displacement=displacement)
 
-    prediction = forward(mesh)
+    prediction = forward(mesh, mesh_mm)
     if prediction.shape != time.shape or not torch.isfinite(prediction).all():
         raise ValueError("GPU probe: the model produced an invalid history")
     prediction.square().mean().backward()
@@ -498,7 +506,7 @@ def gpu_probe(args, probe, design, change, geometry, cache_directory):
                                                    model.neighborhood_k)
         model.register_mesh_graph(base_mesh, geometry.cells(BASE_DESIGN_ID))
         with torch.no_grad():
-            if not torch.isfinite(forward(base_mesh)).all():
+            if not torch.isfinite(forward(base_mesh, geometry.mesh(BASE_DESIGN_ID))).all():
                 raise ValueError("GPU probe: design 6 (no change nodes) gave an invalid history")
     torch.cuda.synchronize()
     print(f"GPU: {torch.cuda.get_device_name(0)} | {model_title(args.model, model_kwargs(args))}, node encoder "

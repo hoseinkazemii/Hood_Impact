@@ -64,8 +64,10 @@ def set_seed(seed: int):
 
 def forward_batch(model, batch, device):
     """(prediction, target) of one collated batch, both normalized."""
+    extra = {"displacement": batch["displacement"].to(device)} if "displacement" in batch else {}
     prediction = model(batch["mesh"].to(device), batch["mesh_batch"].to(device), batch["load"].to(device),
-                       batch["time"].to(device), batch["time_batch"].to(device), batch_size=batch["batch_size"])
+                       batch["time"].to(device), batch["time_batch"].to(device), batch_size=batch["batch_size"],
+                       **extra)
     return prediction, batch["response"].to(device)
 
 

@@ -7,7 +7,8 @@
 
 The command-line options of every trainer come from MODEL_DEFAULTS: the shared network's
 options (all models), Deviator's own options (its node encoder and change path, refused for
-a baseline) and ``--model-options`` (a baseline's PhysicsNeMo options as JSON).
+a baseline), ``--model-options`` (a baseline's PhysicsNeMo options as JSON) and
+``--base-geometry`` (the side experiment, refused for Deviator).
 """
 from __future__ import annotations
 
@@ -40,7 +41,10 @@ DEVIATOR_DEFAULTS = {
     "neighborhood_chunk_size": 1024,
     "change_path": True,
 }
-MODEL_DEFAULTS = {"model": "deviator", "model_options": {}, **SHARED_DEFAULTS, **DEVIATOR_DEFAULTS}
+# base_geometry (baselines only, a side experiment, off in the main comparison): the node encoder also
+# reads each node's displacement from the base design.
+MODEL_DEFAULTS = {"model": "deviator", "model_options": {}, "base_geometry": False, **SHARED_DEFAULTS,
+                  **DEVIATOR_DEFAULTS}
 
 
 def build_model(model, kwargs):
@@ -53,6 +57,8 @@ def build_model(model, kwargs):
 def model_title(model, kwargs):
     """The model's name for logs and reports."""
     name = MODEL_NAMES[model]
+    if kwargs.get("base_geometry"):
+        return f"{name} + base geometry (side experiment)"
     return name if kwargs.get("change_path", True) else f"{name} without its change path (ablation)"
 
 
@@ -77,6 +83,9 @@ def apply_model_arguments(args, parser, argv):
     if args.model == "deviator":
         if args.model_options:
             parser.error("--model-options sets a baseline's options; Deviator's are its own flags")
+        if args.base_geometry:
+            parser.error("--base-geometry is a baseline's extra input; Deviator compares a design with the base "
+                         "design in its change path")
         return
     given = sorted(option for option in explicit_options(argv) if option[2:].replace("-", "_") in DEVIATOR_DEFAULTS)
     if given:
@@ -93,7 +102,8 @@ def model_kwargs(args):
     shared = {key: getattr(args, key) for key in SHARED_DEFAULTS}
     if args.model == "deviator":
         return {**shared, **{key: getattr(args, key) for key in DEVIATOR_DEFAULTS}}
-    return {**shared, "node_encoder": args.model, "node_encoder_options": dict(args.model_options)}
+    return {**shared, "node_encoder": args.model, "node_encoder_options": dict(args.model_options),
+            "base_geometry": args.base_geometry}
 
 
 def model_arguments(model, kwargs):

@@ -136,6 +136,24 @@ class ModelDefinitionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "no change path"):
             ablation.register_design(np.zeros((3, 3)), [(0, 1, 2)], torch.zeros(3, 3))
 
+    def test_base_geometry_widens_a_baselines_node_input_only(self):
+        first_layer = {"transolver": "net.preprocess", "geotransolver": "net.preprocess.0",
+                       "meshgraphnet": "net.node_encoder"}
+        for name in BASELINE_MODELS:
+            with self.subTest(model=name):
+                shapes = []
+                for base_geometry in (False, True):
+                    model = SharedNetwork(**KWARGS, node_encoder=name, node_encoder_options=SMALL_OPTIONS[name],
+                                          base_geometry=base_geometry)
+                    shapes.append({key: tuple(value.shape) for key, value in model.state_dict().items()})
+                changed = {key: (shapes[0][key], shapes[1][key]) for key in shapes[0] if shapes[0][key] != shapes[1][key]}
+                self.assertEqual(list(shapes[0]), list(shapes[1]))
+                (key, (without, given)), = changed.items()  # one weight matrix: the first layer over the node features
+                self.assertTrue(key.startswith(f"baseline_encoder.{first_layer[name]}"), key)
+                self.assertEqual((without[1], given[1], without[0]), (3, 6, given[0]))
+        with self.assertRaisesRegex(ValueError, "Deviator compares a design with the base design"):
+            Deviator(**KWARGS, base_geometry=True)
+
     def test_node_encoder_parameter_counts(self):
         counts = {name: SharedNetwork(**KWARGS, node_encoder=name).node_encoder_parameter_count()
                   for name in BASELINE_MODELS}
@@ -184,14 +202,15 @@ class ToyDesigns:
                              lambda design: self.quads)
         return model
 
-    def predict(self, model, meshes=None, load=None):
+    def predict(self, model, meshes=None, load=None, displacement=None):
         meshes = self.meshes if meshes is None else meshes
         load = self.load[:len(meshes)] if load is None else load
         mesh_batch = torch.cat([torch.full((len(mesh),), b) for b, mesh in enumerate(meshes)])
         time = torch.linspace(-1, 1, 5).repeat(len(meshes))
         time_batch = torch.arange(len(meshes)).repeat_interleave(5)
+        extra = {} if displacement is None else {"displacement": torch.cat(displacement)}
         return model(torch.cat(meshes), mesh_batch, load, time, time_batch,
-                     batch_size=len(meshes)).reshape(len(meshes), -1)
+                     batch_size=len(meshes), **extra).reshape(len(meshes), -1)
 
     @staticmethod
     def open_change_path(model):
@@ -224,6 +243,26 @@ class ModelTests(ToyDesigns, unittest.TestCase):
                     # The output of one sample does not depend on the rest of the batch.
                     alone = self.predict(model, self.meshes[1:2])
                 torch.testing.assert_close(alone[0], output[1], rtol=1e-4, atol=1e-5)
+
+    def test_base_geometry_reads_each_designs_own_displacement(self):
+        displacement = [torch.as_tensor((mesh - self.raw[0]) / 5.0, dtype=torch.float32) for mesh in self.raw]
+        for name in BASELINE_MODELS:
+            with self.subTest(model=name):
+                model = self.model(name, base_geometry=True).eval()
+                with torch.no_grad():
+                    output = self.predict(model, displacement=displacement)
+                    # The same mesh with another displacement: that sample changes, the others do not.
+                    swapped = self.predict(model, displacement=[displacement[0], displacement[2], displacement[2]])
+                    alone = self.predict(model, self.meshes[1:2], displacement=displacement[1:2])
+                self.assertGreater((swapped[1] - output[1]).abs().max().item(), 1e-7)
+                torch.testing.assert_close(swapped[[0, 2]], output[[0, 2]], rtol=1e-4, atol=1e-5)
+                torch.testing.assert_close(alone[0], output[1], rtol=1e-4, atol=1e-5)
+                with self.assertRaisesRegex(ValueError, "displacement is the input of a baseline"):
+                    self.predict(model)
+                with self.assertRaisesRegex(ValueError, "displacement is the input of a baseline"):
+                    self.predict(self.model(name), displacement=displacement)
+                with self.assertRaisesRegex(ValueError, "displacement must have the mesh's shape"):
+                    self.predict(model, displacement=[part[:, :2] for part in displacement])
 
     def test_meshgraphnet_needs_registered_edges(self):
         model = self.model("meshgraphnet")
@@ -319,6 +358,44 @@ class TrainerRoundTripTests(unittest.TestCase):
                         prediction = predictor.predict(unseen, impact(1))
                     self.assertTrue(np.isfinite(prediction).all())
 
+    def test_baselines_with_the_base_geometry_train_reload_and_predict(self):
+        import pandas as pd
+
+        from deviator.data.dataset import SCALERS_FILE, Scalers
+        from deviator.inference import Predictor
+        from toy_data import CHANGES, INNER_PANEL, impact, mesh, training_args, write_dataset
+        from train_hood import main
+
+        previous_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        self.addCleanup(torch.set_num_threads, previous_threads)
+        with tempfile.TemporaryDirectory() as directory:
+            root = write_dataset(Path(directory) / "data")
+            for name in BASELINE_MODELS:
+                with self.subTest(model=name):
+                    run_dir = Path(directory) / name
+                    main(training_args(root, run_dir, "--epochs", "1", "--dropout", "0", "--model", name,
+                                       "--model-options", json.dumps(SMALL_OPTIONS[name]), "--base-geometry", "true",
+                                       deviator=False))
+                    config = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+                    self.assertTrue(config["architecture"]["kwargs"]["base_geometry"])
+                    # N1 and N2 train: 16 nodes each, moved by 2 and 3 mm. Design 6 is the base.
+                    scale = float(np.sqrt((2.0 ** 2 + 3.0 ** 2) / 2))
+                    self.assertAlmostEqual(config["base_geometry"]["scale_mm"], scale, places=6)
+                    scalers = Scalers.load_from(run_dir / SCALERS_FILE)
+                    np.testing.assert_array_equal(scalers.base_mesh, INNER_PANEL)
+                    displacement = scalers.transform_displacement(mesh(4))
+                    self.assertEqual(np.count_nonzero(displacement[:, 2]), len(CHANGES["N4"]))
+                    self.assertAlmostEqual(float(displacement[:, 2].min()), -2.5 / scale, places=6)
+                    self.assertFalse(displacement[:, :2].any())
+                    predictor = Predictor.from_run(run_dir)
+                    exported = pd.read_csv(run_dir / "test_acceleration_histories.csv")
+                    rows = exported[exported["sample"] == 142 * 4 + 1]
+                    np.testing.assert_allclose(predictor.predict(mesh(4), impact(1)), rows["acceleration_pred_g"],
+                                               rtol=2e-5, atol=2e-5)
+                    with self.assertRaisesRegex(ValueError, "base design's node rows"):
+                        predictor.scalers.transform_displacement(mesh(4)[:-1])
+
     def test_options_of_another_model_are_refused(self):
         from toy_data import training_args
         from train_hood import parse_args
@@ -326,6 +403,7 @@ class TrainerRoundTripTests(unittest.TestCase):
         for argv in (["--model", "transolver", "--neighborhood-k", "3"],
                      ["--model", "meshgraphnet", "--change-path", "false"],
                      ["--model-options", '{"n_layers": 2}'],
+                     ["--base-geometry", "true"],
                      ["--model", "transolver", "--model-options", '{"radii": [0.1]}']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 parse_args(training_args("data", "run", *argv, deviator=False))

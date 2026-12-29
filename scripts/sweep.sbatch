@@ -27,10 +27,12 @@
 #       --neighbor-cache-dir /projects/bbqg/$USER/neighbor_graphs_hood
 #   sbatch --array=0-47 --export=ALL,SWEEP_DIR=/projects/...,SWEEP_STAGE=screen scripts/sweep.sbatch
 # Then promote (screen -> full), finalize (full -> seeds, + the Deviator ablation) and report with
-# sweep.py, submitting each printed line. A finished trial is skipped on resubmission. A stopped
-# one (time limit, node failure) is continued from its checkpoint when resubmitted: its folder is
-# kept as <trial>_attempt_<time> and the new attempt resumes from it (or restarts, if it saved no
-# epoch). `python sweep.py status --sweep DIR` lists what is left and prints the resubmit line.
+# sweep.py, submitting each printed line; optional: lower-lr before promote (stage lowlr) and
+# base-geometry after finalize (stage basegeo, the baselines given the base geometry).
+# A finished trial is skipped on resubmission. A stopped one (time limit, node failure) is
+# continued from its checkpoint when resubmitted: its folder is kept as <trial>_attempt_<time> and
+# the new attempt resumes from it (or restarts, if it saved no epoch). `python sweep.py status
+# --sweep DIR` lists what is left and prints the resubmit line.
 #
 # Time: scripts/time_steps.sbatch measures each model's step time on this cluster and prints a
 # --time per stage. A shorter --time backfills sooner; a trial that runs out simply resumes.
@@ -38,7 +40,7 @@ set -eo pipefail
 
 cd "${SLURM_SUBMIT_DIR:?Submit with sbatch from the repository root}"
 : "${SWEEP_DIR:?Set SWEEP_DIR (the sweep directory) with --export=ALL,SWEEP_DIR=...,SWEEP_STAGE=...}"
-: "${SWEEP_STAGE:?Set SWEEP_STAGE to screen, lowlr, full or seeds}"
+: "${SWEEP_STAGE:?Set SWEEP_STAGE to screen, lowlr, full, seeds or basegeo}"
 : "${SLURM_ARRAY_TASK_ID:?Submit as an array job: sbatch --array=...}"
 # shellcheck source=cluster_env.sh
 source scripts/cluster_env.sh  # Delta or DeltaAI: module, venv, threads, WANDB_MODE (online)

@@ -293,6 +293,42 @@ class BudgetTest(unittest.TestCase):
 
 
 class ResumeTest(unittest.TestCase):
+    def test_a_baseline_with_the_base_geometry_resumes_exactly(self):
+        from deviator.training import LAST_CHECKPOINT, Trainer
+        from train_benchmark import main, parse_args
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            path = build_bundle(write_campaign(tmp / "campaign"), "B3", refresh_curves=False, workers=1)
+            settings = ["--bundle", str(path), "--device", "cpu", "--epochs", "2", "--batch-size", "2", "--width", "16",
+                        "--num-heads", "2", "--num-latents", "4", "--latent-layers", "1", "--temporal-layers", "1",
+                        "--train-runs-per-epoch", "4", "--model", "transolver", "--model-options",
+                        json.dumps({"n_layers": 1, "n_hidden": 16, "n_head": 2, "slice_num": 4}),
+                        "--base-geometry", "true", "--wandb-mode", "disabled"]
+            original = Trainer.save_checkpoint
+
+            def save_then_stop(trainer, filename):
+                original(trainer, filename)
+                if Path(filename).name == LAST_CHECKPOINT and len(trainer.train_losses) == 1:
+                    raise RuntimeError("simulated time limit")
+
+            with mock.patch.object(Trainer, "save_checkpoint", save_then_stop):
+                with self.assertRaisesRegex(RuntimeError, "simulated time limit"):
+                    main([*settings, "--output-dir", str(tmp / "source")])
+            with self.assertRaises(SystemExit):
+                parse_args(["--resume-from", str(tmp / "source"), "--base-geometry", "false"])
+            main(["--resume-from", str(tmp / "source"), "--output-dir", str(tmp / "resumed"), "--device", "cpu",
+                  "--wandb-mode", "disabled"])
+            main([*settings, "--output-dir", str(tmp / "baseline")])
+            final, expected = (torch.load(tmp / name / LAST_CHECKPOINT, weights_only=True)
+                               for name in ("resumed", "baseline"))
+            self.assertEqual((final["train_losses"], final["val_losses"]),
+                             (expected["train_losses"], expected["val_losses"]))
+            configs = [json.loads((tmp / name / "config.json").read_text()) for name in ("resumed", "baseline")]
+            # The toy's training edits move three nodes by 0.6 mm and three by 0.5 mm, in y.
+            self.assertAlmostEqual(configs[0]["base_geometry"]["scale_mm"], np.sqrt((0.6 ** 2 + 0.5 ** 2) / 2), places=6)
+            self.assertEqual(configs[0]["base_geometry"], configs[1]["base_geometry"])
+            self.assertTrue((tmp / "resumed" / "benchmark_metrics.json").is_file())
+
     def test_a_stopped_run_resumes_exactly_and_a_finished_one_only_evaluates(self):
         from deviator.training import LAST_CHECKPOINT, Trainer
         from train_benchmark import main, parse_args

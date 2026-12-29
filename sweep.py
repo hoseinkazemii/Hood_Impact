@@ -22,6 +22,11 @@ Protocol (the same for every arm, set once in ``plan``):
             validation loss and of the held-out metrics); for a benchmark also ood_report.md / .csv,
             one table per held-out group beyond validation (test, ood_combo, ood_extent, siblings)
             with every arm beside the simple references (scripts/benchmark_references.py).
+   basegeo  optional side experiment (appendix), after finalize: each baseline's selected
+            configuration, not tuned again, on every seed with --base-geometry true: it also reads
+            each node's displacement from the base design, the comparison Deviator's change path is
+            given. It never enters the selection, summary.* or ood_report.*; report writes it to
+            base_geometry.md / .csv (and base_geometry_ood.md / .csv), beside the main arms.
 
 Selection uses only the validation loss (normalized MSE, the trainers' best checkpoint). The test
 split is read only by ``report``, after selection. Every trial trains with the same batch size and
@@ -35,6 +40,7 @@ over).
     python sweep.py lower-lr --sweep DIR     # optional: screen -> lowlr; status prints its table
     python sweep.py promote --sweep DIR      # screen (+ lowlr) -> full
     python sweep.py finalize --sweep DIR     # full -> seeds (+ ablation)
+    python sweep.py base-geometry --sweep DIR   # optional: selected baselines -> basegeo
     python scripts/benchmark_references.py --sweep DIR   # benchmarks: the references, once
     python sweep.py report --sweep DIR
 
@@ -65,7 +71,7 @@ import numpy as np
 
 REPOSITORY = Path(__file__).resolve().parent
 TRAINERS = {"hood": "train_hood.py", "benchmark": "train_benchmark.py"}
-STAGES = ("screen", "lowlr", "full", "seeds")
+STAGES = ("screen", "lowlr", "full", "seeds", "basegeo")
 SCREEN_STAGES = ("screen", "lowlr")  # what promote ranks; short runs, never scored on held-out data
 SPEC_FILE = "sweep.json"
 
@@ -74,6 +80,9 @@ ARMS = ("deviator", "transolver", "geotransolver", "meshgraphnet")
 ABLATION = "deviator_no_change_path"
 ARM_NAMES = {"deviator": "Deviator", ABLATION: "Deviator without its change path (ablation)",
              "transolver": "Transolver", "geotransolver": "GeoTransolver", "meshgraphnet": "MeshGraphNet"}
+# The side experiment's arms (stage basegeo): a baseline that also reads the base geometry.
+BASE_GEOMETRY_ARMS = {f"{arm}_base_geometry": arm for arm in ARMS if arm != "deviator"}
+ARM_NAMES.update({arm: f"{ARM_NAMES[model]} + base geometry" for arm, model in BASE_GEOMETRY_ARMS.items()})
 
 # Training knobs every arm tunes over the same space: (kind, values) with kind log (log-uniform
 # between the two values) or choice. Dropout is the shared network's.
@@ -165,7 +174,7 @@ def sample_configuration(rng, model):
 
 def arm_model(arm):
     """(--model, change path) of an arm."""
-    return ("deviator", False) if arm == ABLATION else (arm, True)
+    return ("deviator", False) if arm == ABLATION else (BASE_GEOMETRY_ARMS.get(arm, arm), True)
 
 
 def trainer_flags(arm, training, options):
@@ -178,6 +187,8 @@ def trainer_flags(arm, training, options):
         flags += [f"--{key.replace('_', '-')}", str(value)]
     if not change_path:
         flags += ["--change-path", "false"]
+    if arm in BASE_GEOMETRY_ARMS:
+        flags += ["--base-geometry", "true"]
     return flags
 
 
@@ -241,7 +252,8 @@ def command_plan(args, trainer_args):
     if args.screen_epochs > args.epochs:
         raise SystemExit("--screen-epochs must not exceed --epochs")
     owned = sorted({token.split("=", 1)[0] for token in trainer_args}
-                   & {"--model", "--model-options", "--change-path", "--seed", "--epochs", "--output-dir", "--run-name"})
+                   & {"--model", "--model-options", "--change-path", "--base-geometry", "--seed", "--epochs",
+                      "--output-dir", "--run-name"})
     if owned:
         raise SystemExit(f"{owned} are set by the sweep for each trial; remove them from the trainer arguments")
     spec = {
@@ -453,6 +465,12 @@ def command_finalize(args, _):
     require_finished(sweep, full, "full", args.allow_missing)
     if stage_file(sweep, "seeds").exists() and not args.force:
         raise SystemExit("The seeds stage is planned already (--force replans it)")
+    for stage in ("seeds", "basegeo"):  # both repeat the selected configurations
+        if started(sweep, stage):
+            raise SystemExit(f"{stage} trials have started ({started(sweep, stage)[:3]}...); the selection stands")
+    if stage_file(sweep, "basegeo").exists():
+        stage_file(sweep, "basegeo").unlink()
+        print("Dropped the basegeo stage planned for the earlier selection; plan it again with base-geometry")
     seeds, selected = [], {}
     for arm in spec["arms"]:
         best = ranked(sweep, [t for t in full if t["arm"] == arm])
@@ -476,6 +494,28 @@ def command_finalize(args, _):
     write_json(sweep / "selected.json", selected)
     write_json(stage_file(sweep, "seeds"), seeds)
     print_submit(sweep, "seeds", len(seeds))
+
+
+def command_base_geometry(args, _):
+    """The side experiment: every baseline's selected configuration with the base geometry, on every seed."""
+    sweep = Path(args.sweep)
+    spec = read_json(sweep / SPEC_FILE)
+    if not (sweep / "selected.json").is_file():
+        raise SystemExit("No configuration is selected yet: run finalize first")
+    if started(sweep, "basegeo"):
+        raise SystemExit(f"basegeo trials have started ({started(sweep, 'basegeo')[:3]}...); status prints what is left")
+    selected, trials = read_json(sweep / "selected.json"), []
+    for arm, model in BASE_GEOMETRY_ARMS.items():
+        if model in selected:
+            chosen = selected[model]
+            for seed in spec["seeds"]:
+                trials.append(trial_entry("basegeo", len(trials), arm, chosen["training"], chosen["model_options"],
+                                          seed, spec["epochs"], parent=chosen["trial"]))
+            print(f"{arm}: {chosen['trial']} with --base-geometry true on seeds {spec['seeds']}")
+    if not trials:
+        raise SystemExit("This sweep has no baseline to give the base geometry to")
+    write_json(stage_file(sweep, "basegeo"), trials)
+    print_submit(sweep, "basegeo", len(trials))
 
 
 def held_out_metrics(trainer, output_dir):
@@ -523,18 +563,9 @@ def command_report(args, _):
     if final.empty:
         print(f"Wrote {sweep / 'results.csv'} ({len(table)} trials); no finished seed runs to summarize yet")
         return
-    metric_columns = [c for c in final.columns if c == "best_val_loss" or "/" in c]
-    order = [arm for arm in ("deviator", ABLATION, *ARMS) if arm in set(final["arm"])]
-    grouped = final.groupby("arm")
-    summary = grouped[metric_columns].agg(["mean", "std"])
-    summary.columns = [f"{metric}_{stat}" for metric, stat in summary.columns]
-    summary.insert(0, "seeds", grouped.size())
-    summary.insert(1, "parameters", grouped["parameters"].first())
-    summary = summary.loc[list(dict.fromkeys(order))].reset_index()
-    summary.insert(1, "name", summary["arm"].map(ARM_NAMES))
+    order = [arm for arm in dict.fromkeys(("deviator", ABLATION, *ARMS)) if arm in set(final["arm"])]
+    summary, rows = summarize(final, order)
     summary.to_csv(sweep / "summary.csv", index=False)
-    headline = [c for c in ("best_val_loss", "test/effect/effect_r2", "test/curve/relative_l2",
-                            "test/effect/change_mae_pct_points") if c in metric_columns]
     ablation = " The ablation is Deviator's selected configuration without its change path." if spec.get(
         "ablation") else ""
     extra = (len(load_stage(sweep, "lowlr")) // len(spec["arms"]) if stage_file(sweep, "lowlr").exists() else 0)
@@ -542,18 +573,57 @@ def command_report(args, _):
     lines = [f"# Sweep {spec['name']} ({spec['trainer']})", "",
              f"{spec['trials_per_arm']} screen trials per arm{lower} x {spec['screen_epochs']} epochs, best "
              f"{spec['keep']} retrained for {spec['epochs']} epochs, best of those on seeds {spec['seeds']}. "
-             f"Selection: validation loss only.{ablation}", "",
-             "| model | seeds | parameters | " + " | ".join(headline) + " |",
-             "|---|---|---|" + "---|" * len(headline)]
+             f"Selection: validation loss only.{ablation}", "", *rows]
+    (sweep / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    if spec["trainer"] == "benchmark":
+        write_ood_report(sweep, spec, final, order)
+    side = table[(table["status"] == "ok") & (table["stage"] == "basegeo")]
+    if not side.empty:
+        write_base_geometry_report(sweep, spec, pd.concat([final, side], ignore_index=True), order)
+
+
+def summarize(final, order):
+    """(table, markdown rows) of the finished runs ``final``: per arm, in ``order``, the mean and std over
+    its seeds of the validation loss and every held-out metric; the markdown shows the headline ones."""
+    import pandas as pd
+
+    metric_columns = [c for c in final.columns if c == "best_val_loss" or "/" in c]
+    grouped = final.groupby("arm")
+    summary = grouped[metric_columns].agg(["mean", "std"])
+    summary.columns = [f"{metric}_{stat}" for metric, stat in summary.columns]
+    summary.insert(0, "seeds", grouped.size())
+    summary.insert(1, "parameters", grouped["parameters"].first())
+    summary = summary.loc[order].reset_index()
+    summary.insert(1, "name", summary["arm"].map(ARM_NAMES))
+    headline = [c for c in ("best_val_loss", "test/effect/effect_r2", "test/curve/relative_l2",
+                            "test/effect/change_mae_pct_points") if c in metric_columns]
+    lines = ["| model | seeds | parameters | " + " | ".join(headline) + " |", "|---|---|---|" + "---|" * len(headline)]
     for _, row in summary.iterrows():
         cells = [f"{row[f'{m}_mean']:.4g} ± {row[f'{m}_std']:.2g}" if np.isfinite(row[f"{m}_std"])
                  else f"{row[f'{m}_mean']:.4g}" for m in headline]
         count = f"{int(row['parameters']):,}" if pd.notna(row["parameters"]) else "?"
         lines.append(f"| {row['name']} | {row['seeds']} | {count} | " + " | ".join(cells) + " |")
-    (sweep / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n".join(lines))
+    return summary, lines
+
+
+def write_base_geometry_report(sweep, spec, runs, main_order):
+    """base_geometry.md / .csv: the main arms' runs and the side experiment's together, each baseline
+    followed by itself with the base geometry; for a benchmark also base_geometry_ood.md / .csv."""
+    variants = {model: arm for arm, model in BASE_GEOMETRY_ARMS.items() if arm in set(runs["arm"])}
+    order = []
+    for arm in main_order:
+        order += [arm] + ([variants[arm]] if arm in variants else [])
+    summary, rows = summarize(runs, order)
+    summary.to_csv(sweep / "base_geometry.csv", index=False)
+    lines = [f"# Sweep {spec['name']}: baselines given the base geometry (side experiment)", "",
+             "\"+ base geometry\": the baseline also reads each node's displacement from the same node of the base "
+             "design, with the configuration selected without it (not tuned again). Deviator's change path finds the "
+             "changed nodes without node correspondence. The main comparison is summary.md.", "", *rows]
+    (sweep / "base_geometry.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n" + "\n".join(lines))
     if spec["trainer"] == "benchmark":
-        write_ood_report(sweep, spec, final, order)
+        write_ood_report(sweep, spec, runs, order, "base_geometry_ood", ", with the base-geometry side experiment")
 
 
 def lookup(entry, path):
@@ -582,9 +652,9 @@ def reference_rows(final, references, group, metrics):
     return rows
 
 
-def write_ood_report(sweep, spec, final, order):
-    """ood_report.md / ood_report.csv of a benchmark sweep: one table per held-out group beyond
-    validation, every arm (mean ± std over its seeds) beside the simple references."""
+def write_ood_report(sweep, spec, final, order, stem="ood_report", title=""):
+    """<stem>.md / .csv of a benchmark sweep: one table per held-out group beyond validation,
+    every arm (mean ± std over its seeds) beside the simple references."""
     import pandas as pd
 
     groups = [group for group in OOD_GROUPS if f"{group}/runs" in final.columns]
@@ -598,7 +668,7 @@ def write_ood_report(sweep, spec, final, order):
     source = (f"{REFERENCES_FILE} (scripts/benchmark_references.py; ridge: {payload['ridge']['components']} "
               f"components, alpha {payload['ridge']['alpha']:g}, chosen on validation)" if payload else
               "the trials' own baselines only; run scripts/benchmark_references.py for the mean curve and the ridge")
-    lines = [f"# Sweep {spec['name']}: held-out generalization", "",
+    lines = [f"# Sweep {spec['name']}: held-out generalization{title}", "",
              f"Each arm: its selected configuration (by validation loss only) on seeds {spec['seeds']}, mean ± std. "
              "No group below was used for training or selection. effect R²: 0 = copying the base design, "
              f"1 = perfect. References in italics, from {source}."]
@@ -630,8 +700,8 @@ def write_ood_report(sweep, spec, final, order):
                 cells.append(form.format(value) if finite else "–")
             records.append(record)
             lines.append(f"| *{REFERENCE_NAMES[name]}* | – | " + " | ".join(cells) + " |")
-    pd.DataFrame(records).to_csv(sweep / "ood_report.csv", index=False)
-    (sweep / "ood_report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    pd.DataFrame(records).to_csv(sweep / f"{stem}.csv", index=False)
+    (sweep / f"{stem}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n" + "\n".join(lines))
 
 
@@ -720,13 +790,15 @@ def main(argv=None):
     lower.add_argument("--sweep", required=True)
     lower.add_argument("--lrs", type=float, nargs="+", default=[5e-5, 2e-5])
     lower.add_argument("--allow-missing", action="store_true")
+    commands.add_parser("base-geometry", help="selected baselines -> basegeo: also given the base geometry "
+                                              "(side experiment)").add_argument("--sweep", required=True)
     for name in ("report", "status"):
         commands.add_parser(name).add_argument("--sweep", required=True)
     args = parser.parse_args(argv)
     if trainer_args and args.command not in ("plan", "run"):
         parser.error("trainer arguments after -- belong to plan (or run)")
     handler = {"plan": command_plan, "run": command_run, "promote": command_promote, "finalize": command_finalize,
-               "lower-lr": command_lower_lr,
+               "lower-lr": command_lower_lr, "base-geometry": command_base_geometry,
                "report": command_report, "status": command_status}[args.command]
     handler(args, trainer_args)
 

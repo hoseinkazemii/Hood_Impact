@@ -8,6 +8,10 @@ baselines have no change path: no change-node detection, no change readout, no c
 information of any kind, and, like Deviator's node encoder, no load input (the load enters
 only through the shared pooling).
 
+The one exception is the side experiment ``base_geometry=True`` (--base-geometry true, never the
+main comparison): the baseline also reads each node's displacement from the base design, three
+more node features beside its coordinates; nothing else in the model changes.
+
 The models are ports of NVIDIA PhysicsNeMo 2.3.0 (transolver.py, geotransolver.py,
 meshgraphnet.py), copied rather than imported because PhysicsNeMo needs torch>=2.13 and
 MeshGraphNet needs PyTorch Geometric. GeoTransolver's ball-query distances and
@@ -65,19 +69,19 @@ def resolve_baseline_options(model: str, options: dict | None) -> dict:
 class BaselineNodeEncoder(nn.Module):
     """One baseline as the shared network's node encoder: node coordinates (N, 3) -> node features (N, width).
 
-    ``features`` (N, 3): the normalized mesh, the input Deviator's node encoder
-    reads too. ``positions`` (N, 3): the mesh in isotropic units (centred, divided by the
+    ``features`` (N, in_dim): the normalized mesh (3), the input Deviator's node encoder
+    reads too; with the side experiment's base_geometry, also each node's displacement
+    from the base design (6). ``positions`` (N, 3): the mesh in isotropic units (centred, divided by the
     mesh scaler's largest axis scale), for GeoTransolver's ball queries and
     MeshGraphNet's edge features. ``neighbors``: (N, K) nearest-node indices in
     ascending distance, K = the largest ball-query count (GeoTransolver only).
     ``edges``: (2, E) mesh edges (MeshGraphNet only).
     """
 
-    def __init__(self, model: str, width: int, options: dict):
+    def __init__(self, model: str, width: int, options: dict, in_dim: int = 3):
         super().__init__()
         options = resolve_baseline_options(model, options)
         self.model = model
-        in_dim = 3  # the node's coordinates, as Deviator's node encoder reads them
         if model == "transolver":
             self.net = Transolver(in_dim, width, **options)
         elif model == "geotransolver":

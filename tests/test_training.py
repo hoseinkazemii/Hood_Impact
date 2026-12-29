@@ -5,7 +5,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import pytest
+import torch
 
 pytest.importorskip("wandb")
 
@@ -14,6 +16,7 @@ import wandb  # noqa: E402
 import train_benchmark  # noqa: E402
 import train_hood  # noqa: E402
 from deviator import utils  # noqa: E402
+from deviator.data.dataset import Scalers, collate, subset  # noqa: E402
 from deviator.training import TrainingConfig  # noqa: E402
 
 
@@ -60,6 +63,43 @@ def test_validation_loss_weights_every_point_equally(tmp_path):
 
 
 # ---------------------------------------------------------------------------------- W&B settings
+def test_displacement_joins_the_samples_only_after_it_is_fitted(tmp_path):
+    base = np.arange(12, dtype=np.float32).reshape(4, 3)
+    meshes = [base.copy(), base.copy()]
+    meshes[0][1, 2] += 3.0
+    meshes[1][[2, 3], 0] -= 1.0
+    data = {"meshes": meshes, "loads": np.array([[0, 1], [1, 0]], np.float32),
+            "times": [np.arange(3, dtype=np.float32)] * 2, "responses": [np.arange(3, dtype=np.float32)] * 2,
+            "samples": [1, 2]}
+    scalers = Scalers()
+    scalers.fit(meshes, data["loads"], data["times"], data["responses"])
+    dataset = subset(data, [1, 2], scalers)
+    plain = collate([dataset[0], dataset[1]])
+    assert "displacement" not in plain
+    scalers.save(tmp_path / "plain.joblib")
+    assert Scalers.load_from(tmp_path / "plain.joblib").base_mesh is None
+
+    description = scalers.fit_displacement(base, iter(meshes))
+    scale = np.sqrt((9.0 + 1.0 + 1.0) / 3)  # three moved nodes
+    assert description["scale_mm"] == pytest.approx(scale)
+    batch = collate([dataset[0], dataset[1]])
+    expected = (np.concatenate(meshes) - np.concatenate([base, base])) / scale
+    np.testing.assert_allclose(batch["displacement"].numpy(), expected, rtol=1e-6)
+    assert batch["displacement"].dtype == torch.float32
+    assert all(torch.equal(batch[key], plain[key]) for key in plain if key != "batch_size")  # nothing else changes
+
+    scalers.save(tmp_path / "scalers.joblib")
+    loaded = Scalers.load_from(tmp_path / "scalers.joblib")
+    np.testing.assert_array_equal(loaded.transform_displacement(meshes[0]), scalers.transform_displacement(meshes[0]))
+    loaded.fit_displacement(base, meshes)  # a resumed run on the same data
+    with pytest.raises(ValueError, match="differ from the resumed run's"):
+        loaded.fit_displacement(base + 1, [mesh + 1 for mesh in meshes])
+    with pytest.raises(ValueError, match="move no node"):
+        Scalers().fit_displacement(base, [base])
+    with pytest.raises(ValueError, match="same node rows"):
+        Scalers().fit_displacement(base, [base[:3]])
+
+
 def test_defaults_log_online_to_one_project():
     with mock.patch.dict(os.environ, {}, clear=True):
         hood = train_hood.parse_args([])
