@@ -146,6 +146,7 @@ python sweep.py plan --sweep $SWEEP --trainer hood --trials 12 --keep 3 \
     --epochs 100 --screen-epochs 30 --seeds 42 43 44 -- --device cuda
 sbatch --array=0-47 --export=ALL,SWEEP_DIR=$SWEEP,SWEEP_STAGE=screen scripts/sweep.sbatch
 python sweep.py lower-lr --sweep $SWEEP     # optional: submit the printed line (lowlr stage)
+python sweep.py rescreen --sweep $SWEEP     # optional, after lowlr: submit the line if it prints one
 python sweep.py promote  --sweep $SWEEP     # submit the printed line (full stage)
 python sweep.py finalize --sweep $SWEEP     # submit the printed line (seeds + ablation)
 python sweep.py base-geometry --sweep $SWEEP  # optional: submit the printed line (basegeo stage)
@@ -154,6 +155,8 @@ python sweep.py report   --sweep $SWEEP     # results.csv, summary.csv, summary.
 
 - `lower-lr` repeats every model's best screen configuration at learning rates below the sampled
   range; these trials then compete in `promote`.
+- `rescreen` applies one rule to every model: if its best trial is a `lower-lr` one, its other screen
+  configurations are run again at that learning rate and compete in `promote` too.
 - `base-geometry` is the side experiment: each baseline's selected configuration, not tuned again,
   on every seed with `--base-geometry true`. It never changes the selection or `summary.*`;
   `report` writes it to `base_geometry.md` / `.csv`.

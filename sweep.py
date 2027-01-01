@@ -13,6 +13,9 @@ Protocol (the same for every arm, set once in ``plan``):
    lowlr    optional: the best screen configuration of every arm again, at learning rates below the
             sampled range (``--lrs``) with everything else fixed. It tests whether the range held an
             arm back; its trials then compete in the promotion like the screen's.
+   rescreen optional, after lowlr: if an arm's best trial so far is a lowlr one, its other screen
+            configurations were judged at rates that do not suit it, so each is run again at that
+            learning rate. The same rule for every arm and dataset; these trials compete too.
 2. full     the ``--keep`` best screen configurations per arm by best validation loss, retrained for
             the full ``--epochs`` (successive halving with one cut).
 3. seeds    the best full configuration per arm, retrained with the other ``--seeds`` (the full run
@@ -38,7 +41,8 @@ over).
     python sweep.py status --sweep DIR       # prints the sbatch line of each unfinished stage
     sbatch --array=0-47 --export=ALL,SWEEP_DIR=DIR,SWEEP_STAGE=screen scripts/sweep.sbatch
     python sweep.py lower-lr --sweep DIR     # optional: screen -> lowlr; status prints its table
-    python sweep.py promote --sweep DIR      # screen (+ lowlr) -> full
+    python sweep.py rescreen --sweep DIR     # optional: lowlr -> rescreen, only for the arms the rule names
+    python sweep.py promote --sweep DIR      # screen (+ lowlr, rescreen) -> full
     python sweep.py finalize --sweep DIR     # full -> seeds (+ ablation)
     python sweep.py base-geometry --sweep DIR   # optional: selected baselines -> basegeo
     python scripts/benchmark_references.py --sweep DIR   # benchmarks: the references, once
@@ -71,8 +75,8 @@ import numpy as np
 
 REPOSITORY = Path(__file__).resolve().parent
 TRAINERS = {"hood": "train_hood.py", "benchmark": "train_benchmark.py"}
-STAGES = ("screen", "lowlr", "full", "seeds", "basegeo")
-SCREEN_STAGES = ("screen", "lowlr")  # what promote ranks; short runs, never scored on held-out data
+STAGES = ("screen", "lowlr", "rescreen", "full", "seeds", "basegeo")
+SCREEN_STAGES = ("screen", "lowlr", "rescreen")  # what promote ranks; short runs, never scored on held-out data
 SPEC_FILE = "sweep.json"
 
 # The tuned arms (= --model of the trainers), and the ablation trained only in the seeds stage.
@@ -428,6 +432,55 @@ def print_lower_lr(sweep):
         print(f"  {arm}: " + " | ".join(cells))
 
 
+def command_rescreen(args, _):
+    """For every arm whose best trial is a lowlr one: its other screen configurations at that learning rate."""
+    sweep = Path(args.sweep)
+    spec = read_json(sweep / SPEC_FILE)
+    screen, low = load_stage(sweep, "screen"), load_stage(sweep, "lowlr")
+    require_finished(sweep, screen, "screen", args.allow_missing)
+    require_finished(sweep, low, "lowlr", args.allow_missing)
+    if stage_file(sweep, "rescreen").exists():
+        raise SystemExit("The rescreen stage is planned already; status prints what is left of it")
+    if started(sweep, "full"):
+        raise SystemExit(f"Full trials have started ({started(sweep, 'full')[:3]}...); the promotion cannot change")
+    trials = []
+    for arm in spec["arms"]:
+        best = ranked(sweep, [t for t in screen + low if t["arm"] == arm])
+        if not best:
+            raise SystemExit(f"{arm}: no screen trial finished")
+        loss, winner = best[0]
+        lr = winner["training"]["lr"]
+        if winner["stage"] != "lowlr":
+            print(f"{arm}: best at lr {lr:.3g}, inside the screen's range; not repeated")
+            continue
+        others = [t for t in screen if t["arm"] == arm and t["id"] != winner["parent"]]
+        for parent in others:
+            entry = trial_entry("rescreen", len(trials), arm, {**parent["training"], "lr": lr},
+                                parent["model_options"], parent["seed"], parent["epochs"], parent=parent["id"])
+            entry["parameters"] = parent.get("parameters")
+            trials.append(entry)
+        print(f"{arm}: best at lr {lr:g}, below the screen's range (validation loss {loss:.4g}); its other "
+              f"{len(others)} screen configurations again at lr {lr:g}")
+    if not trials:
+        print("No model is best below the screen's range: no rescreen stage, go on with promote")
+        return
+    write_json(stage_file(sweep, "rescreen"), trials)
+    print_submit(sweep, "rescreen", len(trials))
+
+
+def print_rescreen(sweep):
+    """Per arm of the rescreen stage: its best validation loss before the stage and in it."""
+    before, trials = load_stage(sweep, "screen") + load_stage(sweep, "lowlr"), load_stage(sweep, "rescreen")
+    for arm in dict.fromkeys(trial["arm"] for trial in trials):
+        repeated = [t for t in trials if t["arm"] == arm]
+        cells = []
+        for name, group in (("before", [t for t in before if t["arm"] == arm]),
+                            (f"rescreen at lr {repeated[0]['training']['lr']:g}", repeated)):
+            best = ranked(sweep, group)
+            cells.append(f"{name}: " + (f"{best[0][0]:.4g} ({best[0][1]['id']})" if best else "-"))
+        print(f"  {arm}: " + " | ".join(cells))
+
+
 def command_promote(args, _):
     sweep = Path(args.sweep)
     spec = read_json(sweep / SPEC_FILE)
@@ -570,10 +623,14 @@ def command_report(args, _):
         "ablation") else ""
     extra = (len(load_stage(sweep, "lowlr")) // len(spec["arms"]) if stage_file(sweep, "lowlr").exists() else 0)
     lower = f" (+ {extra} at lower learning rates)" if extra else ""
+    repeated = load_stage(sweep, "rescreen") if stage_file(sweep, "rescreen").exists() else []
+    again = "".join(f" {ARM_NAMES[arm]}, best below the screen's learning rates, also ran its other screen "
+                    f"configurations at lr {next(t for t in repeated if t['arm'] == arm)['training']['lr']:g}."
+                    for arm in dict.fromkeys(t["arm"] for t in repeated))
     lines = [f"# Sweep {spec['name']} ({spec['trainer']})", "",
              f"{spec['trials_per_arm']} screen trials per arm{lower} x {spec['screen_epochs']} epochs, best "
              f"{spec['keep']} retrained for {spec['epochs']} epochs, best of those on seeds {spec['seeds']}. "
-             f"Selection: validation loss only.{ablation}", "", *rows]
+             f"Selection: validation loss only.{again}{ablation}", "", *rows]
     (sweep / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     if spec["trainer"] == "benchmark":
@@ -718,6 +775,8 @@ def command_status(args, _):
             print_submit(sweep, stage, len(trials), pending)
         if stage == "lowlr":
             print_lower_lr(sweep)
+        if stage == "rescreen":
+            print_rescreen(sweep)
 
 
 # sbatch options of the cluster this runs on: scripts/sweep.sbatch defaults to Delta's A40s; DeltaAI
@@ -790,6 +849,10 @@ def main(argv=None):
     lower.add_argument("--sweep", required=True)
     lower.add_argument("--lrs", type=float, nargs="+", default=[5e-5, 2e-5])
     lower.add_argument("--allow-missing", action="store_true")
+    again = commands.add_parser("rescreen", help="lowlr -> rescreen: the other configurations of an arm that is best "
+                                                 "below the screen's learning rates")
+    again.add_argument("--sweep", required=True)
+    again.add_argument("--allow-missing", action="store_true")
     commands.add_parser("base-geometry", help="selected baselines -> basegeo: also given the base geometry "
                                               "(side experiment)").add_argument("--sweep", required=True)
     for name in ("report", "status"):
@@ -798,7 +861,7 @@ def main(argv=None):
     if trainer_args and args.command not in ("plan", "run"):
         parser.error("trainer arguments after -- belong to plan (or run)")
     handler = {"plan": command_plan, "run": command_run, "promote": command_promote, "finalize": command_finalize,
-               "lower-lr": command_lower_lr, "base-geometry": command_base_geometry,
+               "lower-lr": command_lower_lr, "rescreen": command_rescreen, "base-geometry": command_base_geometry,
                "report": command_report, "status": command_status}[args.command]
     handler(args, trainer_args)
 

@@ -218,6 +218,58 @@ class ProtocolTests(unittest.TestCase):
             with self.assertRaises(SystemExit):  # a started full stage keeps its plan
                 sweep.main(["promote", "--sweep", str(folder), "--force"])
 
+    def test_rescreen_repeats_the_other_configurations_of_an_arm_that_is_best_below_the_range(self):
+        def finish(trials, losses):
+            for trial, loss in zip(trials, losses, strict=True):
+                sweep.write_json(folder / trial["output_dir"] / "sweep_result.json",
+                                 {"id": trial["id"], "status": "ok", "best_val_loss": loss})
+
+        def call(*command):
+            with mock.patch("builtins.print") as printed:
+                sweep.main([command[0], "--sweep", str(folder), *command[1:]])
+            return "\n".join(str(line.args[0]) for line in printed.call_args_list)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = write_dataset(Path(directory) / "data")
+            folder = Path(directory) / "sweep"
+            sweep.main(["plan", "--sweep", str(folder), "--trainer", "hood", "--arms", "deviator", "meshgraphnet",
+                        "--trials", "3", "--keep", "2", "--epochs", "2", "--screen-epochs", "1", "--seeds", "42",
+                        "--", *toy_trainer_args(root), "--wandb-mode", "disabled"])
+            screen = sweep.load_stage(folder, "screen")
+            finish(screen, (0.3, 0.1, 0.2, 0.6, 0.4, 0.5))
+            with self.assertRaises(SystemExit):  # no lowlr stage yet
+                call("rescreen")
+            call("lower-lr")
+            low = sweep.load_stage(folder, "lowlr")
+            with self.assertRaises(SystemExit):  # the lower rates have not finished
+                call("rescreen")
+            finish(low, (0.15, 0.9, 0.45, 0.7))  # no arm is best below the range
+            self.assertIn("go on with promote", call("rescreen"))
+            self.assertFalse((folder / "stage_rescreen.json").exists())
+            finish(low, (0.15, 0.9, 0.7, 0.05))  # MeshGraphNet is, at the second rate
+            printed = call("rescreen")
+            self.assertIn("SWEEP_STAGE=rescreen", printed)
+            self.assertIn("--array=0-1 ", printed)
+            again = sweep.load_stage(folder, "rescreen")
+            self.assertEqual([(t["arm"], t["parent"], t["training"]["lr"]) for t in again],
+                             [("meshgraphnet", screen[3]["id"], 2e-5), ("meshgraphnet", screen[5]["id"], 2e-5)])
+            for trial, parent in zip(again, (screen[3], screen[5])):  # only the learning rate differs
+                differ = [(a, b) for a, b in zip(trial["flags"], parent["flags"], strict=True) if a != b]
+                self.assertEqual(differ, [("2e-05", str(parent["training"]["lr"]))])
+                self.assertEqual([trial[key] for key in ("seed", "epochs")], [parent[key] for key in ("seed", "epochs")])
+            with self.assertRaises(SystemExit):  # planned once
+                call("rescreen")
+            with self.assertRaises(SystemExit):  # it has not finished
+                call("promote")
+            call("run", "--stage", "rescreen", "--index", "0")  # the real trainer
+            self.assertEqual(sweep.result_of(folder, again[0])["status"], "ok")
+            finish(again, (0.8, 0.01))
+            self.assertIn(f"before: 0.05 ({low[3]['id']}) | rescreen at lr 2e-05: 0.01 ({again[1]['id']})",
+                          call("status"))
+            call("promote")
+            self.assertEqual([t["parent"] for t in sweep.load_stage(folder, "full")],
+                             [screen[1]["id"], low[0]["id"], again[1]["id"], low[3]["id"]])
+
     def test_a_stopped_trial_resumes_from_its_checkpoint(self):
         import train_hood
         from deviator.training import LAST_CHECKPOINT, Trainer
